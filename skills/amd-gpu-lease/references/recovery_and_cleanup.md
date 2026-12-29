@@ -10,6 +10,11 @@ amd-gpu-lease status --provider "$PROVIDER" --json
 amd-gpu-lease reap --provider "$PROVIDER" --project "$PROJECT" --dry-run --json
 ```
 
+After context loss or output truncation, use
+`amd-gpu-lease status --provider "$PROVIDER" --compact --json` (optionally with
+`--run-id "$RUN_ID"`) to verify lease identity, remaining TTL, artifact
+progress and `teardown_confirmed` in one short JSON summary.
+
 - Match `active_leases` by project, `run_id` and `instance_id`. Review
   `expired_run_ids`, `stale_local_run_ids`, `orphan_cloud_instance_ids` and
   `unmanaged_cloud_instance_ids`. A missing local lease can mean another host
@@ -21,6 +26,27 @@ amd-gpu-lease reap --provider "$PROVIDER" --project "$PROJECT" --dry-run --json
   considering another job. Never repeat a create request to discover whether
   the first one succeeded. If the API is unavailable, disclose the uncertainty
   and use the provider console to verify the ID and billing state.
+- On `LEASE_SCOPE_UNVERIFIED`, restore the original credentials, endpoint and
+  Hot Aisle team. Older leases and rotated credentials require a unique live
+  run match with the recorded instance ID, if known. Keep the reservation
+  when ownership cannot be verified. Do not use `--confirm-absent` to bypass
+  this check.
+
+## Unconfirmed creation
+
+`PROVISION_UNCONFIRMED` keeps the local concurrency slot. A crash before saving
+the instance ID can also leave a `provisioning` reservation. An empty list
+alone cannot release either reservation. If the instance appears, use the
+authorized targeted teardown below. For known IDs missing from inventory,
+`reap` checks each ID directly before proposing or performing archival.
+
+Only after the operator verifies in the original provider account that no
+instance was created, use
+`amd-gpu-lease destroy "$RUN_ID" --provider "$PROVIDER" --confirm-absent --json`
+or `manager.destroy(run_id, confirm_absent=True)`. This requires a failed create
+or an expired `provisioning` reservation without an ID and a fresh, valid lookup
+with no match. It sends no DELETE. The archived state is `failed` and compact
+status reports `failed_no_instance`. If the lookup fails, keep the reservation.
 
 ## Authorized teardown
 
@@ -38,7 +64,8 @@ IDs. Recheck the preview immediately. If targets changed, stop. To limit deletio
 to a fixed set, destroy each authorized target individually. Bulk `reap`
 recomputes its targets when `--dry-run` is removed. Require separate explicit
 permission for `--all-projects` or `--include-active`. Check `errors`, `destroyed`
-and status again. Leave unmanaged resources untouched.
+and status again. When failures differ, follow each entry's `next_action` and
+retry only the targets marked `retryable`. Leave unmanaged resources untouched.
 
 ## Failure handling
 

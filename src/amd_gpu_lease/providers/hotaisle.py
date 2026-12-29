@@ -30,7 +30,11 @@ from amd_gpu_lease.models import (
     project_tag_matches,
 )
 from amd_gpu_lease.providers import get_provider_capability
-from amd_gpu_lease.providers._catalog import catalog_items
+from amd_gpu_lease.providers._catalog import (
+    catalog_items,
+    instance_items,
+    parse_instances,
+)
 
 _GIB = 1024**3
 _MIB = 1024**2
@@ -131,6 +135,9 @@ class HotAisleProvider:
 
     def _team_prefix(self) -> str:
         return f"/teams/{urllib.parse.quote(self.resolve_team(), safe='')}"
+
+    def lease_scope(self, run_id: str) -> str:
+        return self._http.lease_scope(self.provider_name, run_id, self.resolve_team())
 
     def get_account(self) -> AccountInfo:
         team = self.resolve_team()
@@ -326,10 +333,18 @@ class HotAisleProvider:
         _, body = self._http.request_json(
             "GET", f"{self._team_prefix()}/virtual_machines/", retry_transient=True
         )
-        items = _extract_items(
-            body, ("virtual_machines", "vms", "instances", "results", "data")
+        items = instance_items(
+            body,
+            "virtual_machines",
+            "vms",
+            "instances",
+            "items",
+            "results",
+            "data",
+            allow_list=True,
+            id_fields=("deployment_id", "id", "name"),
         )
-        instances = [self._parse_vm(item) for item in items]
+        instances = parse_instances(items, self._parse_vm)
         if tag_name:
             proj_target = (
                 tag_name.removeprefix("project:")

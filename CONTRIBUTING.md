@@ -1,6 +1,6 @@
 # Contributing to `amd-gpu-lease`
 
-Contributions are welcome—especially **live-hardware verification reports** for spec-implemented providers (`digitalocean`, `hotaisle`, `runpod`, `vultr`), non-Linux POSIX host reports (macOS / WSL2), vLLM/ROCm workflow recipes, and new AMD GPU cloud adapters.
+Contributions are welcome—especially **live-hardware verification reports** for spec-implemented providers (`digitalocean`, `hotaisle`, `runpod`, `vultr`), non-Linux POSIX host reports (macOS / WSL2), AMD GPU workflow recipes (ROCm, HIP, PyTorch, AITER, vLLM, SGLang), and new AMD GPU cloud adapters.
 
 ## Development Setup
 
@@ -10,7 +10,7 @@ uv run pytest -v
 uv run ruff check .
 uv run ruff format --check .
 uv run ty check
-bash -n examples/vllm_pr_test.sh
+for script in examples/*.sh; do bash -n "$script"; done
 ```
 
 Please keep runtime dependencies at **zero** (`dependencies = []`, Python 3.11+ standard library only) and sign off commits (`git commit -s`).

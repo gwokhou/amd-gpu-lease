@@ -28,7 +28,11 @@ from amd_gpu_lease.models import (
     SSHKeyInfo,
 )
 from amd_gpu_lease.providers import get_provider_capability
-from amd_gpu_lease.providers._catalog import catalog_items
+from amd_gpu_lease.providers._catalog import (
+    catalog_items,
+    instance_items,
+    parse_instances,
+)
 
 
 class DigitalOceanV2Provider:
@@ -92,6 +96,8 @@ class DigitalOceanV2Provider:
             _, body = self._http.request_json("GET", page_path, retry_transient=True)
             if item_key == "sizes":
                 page_items = catalog_items(body, item_key)
+            elif item_key == "droplets":
+                page_items = instance_items(body, item_key)
             elif isinstance(body, dict):
                 raw_page = body.get(item_key)
                 page_items = (
@@ -105,6 +111,11 @@ class DigitalOceanV2Provider:
             pages = (body.get("links") or {}).get("pages") or {}
             has_next = bool(pages.get("next"))
             total = (body.get("meta") or {}).get("total")
+            if item_key == "droplets" and (
+                (has_next and not page_items)
+                or (isinstance(total, int) and has_next != (len(items) < total))
+            ):
+                raise ProviderAPIError(None, "Inconsistent droplet pagination")
             if (
                 not has_next
                 or not page_items
@@ -114,6 +125,9 @@ class DigitalOceanV2Provider:
         raise ProviderAPIError(
             None, f"Pagination exceeded max_pages={max_pages} for {path}"
         )
+
+    def lease_scope(self, run_id: str) -> str:
+        return self._http.lease_scope(self.provider_name, run_id)
 
     def get_account(self) -> AccountInfo:
         _, body = self._http.request_json("GET", "/v2/account", retry_transient=True)
@@ -164,9 +178,9 @@ class DigitalOceanV2Provider:
         if tag_name:
             path += f"&tag_name={urllib.parse.quote(tag_name)}"
         raw = self._get_paginated(path, "droplets")
-        return [
-            InstanceInfo.from_api(item, provider=self.provider_name) for item in raw
-        ]
+        return parse_instances(
+            raw, lambda item: InstanceInfo.from_api(item, provider=self.provider_name)
+        )
 
     def get_instance(self, instance_id: int | str) -> InstanceInfo:
         _, body = self._http.request_json(

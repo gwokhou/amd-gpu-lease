@@ -1,10 +1,11 @@
 ---
 name: amd-gpu-lease
 description: >-
-  Use for live AMD Instinct GPU stock, regions, quota and pricing, renting,
-  debugging, profiling, kernel tuning, vLLM PR checks, multi-GPU testing,
-  Python automation, leaked lease checks and cleanup on AMD Developer Cloud,
-  DigitalOcean, Hot Aisle, RunPod or Vultr (MI300X, MI325X, MI350X, MI355X).
+  Use for on-demand AMD Instinct GPU development and testing: live stock,
+  regions, quota and pricing, renting, debugging, ROCm, HIP, PyTorch, AITER,
+  vLLM, SGLang, profiling, kernel tuning, multi-GPU testing, Python automation,
+  leaked lease checks and cleanup on AMD Developer Cloud, DigitalOcean, Hot
+  Aisle, RunPod or Vultr (MI300X, MI325X, MI350X, MI355X).
 ---
 
 # AMD GPU lease runbook
@@ -24,7 +25,8 @@ following these examples. Installing the skill alone does not install the CLI.
 | Write automation or expose a local catalog | Mode C · [Python SDK and HTTP service](./references/python_sdk_and_env.md) |
 | Investigate an interruption, orphan or failed teardown | [Recovery and cleanup](./references/recovery_and_cleanup.md) |
 | Select a cloud, image, SSH user or container | [Provider differences](./references/provider_specifics.md) |
-| Test a vLLM PR, profile ROCm or verify multiple GPUs | [vLLM and ROCm](./references/vllm_rocm_workflows.md) |
+| Profile ROCm, run PyTorch/HIP/AITER/SGLang jobs, or test multiple GPUs | [ROCm workflows](./references/rocm_workflows.md) |
+| Test a vLLM PR or rebuild vLLM ROCm extensions | [vLLM workflows](./references/vllm_workflows.md) |
 
 ## Before spending or deleting anything
 

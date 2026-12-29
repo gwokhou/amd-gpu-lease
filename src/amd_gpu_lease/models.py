@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -84,6 +84,41 @@ _KNOWN_VRAM_BY_MODEL: dict[str, int] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class FailureGuidance:
+    """Machine-readable recovery guidance for CLI/SDK failures."""
+
+    error_code: str
+    retryable: bool
+    safe_to_provision: bool
+    next_action: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class GuidedError(Exception):
+    """Mixin attaching structured FailureGuidance to standard exceptions."""
+
+    guidance: FailureGuidance
+
+    def __init__(self, message: str, *, guidance: FailureGuidance) -> None:
+        super().__init__(message)
+        self.guidance = guidance
+
+
+class LeaseValueError(GuidedError, ValueError):
+    """Validation or preflight error with structured guidance."""
+
+
+class LeaseRuntimeError(GuidedError, RuntimeError):
+    """Lifecycle, concurrency, or teardown error with structured guidance."""
+
+
+class LeaseTimeoutError(GuidedError, TimeoutError):
+    """Provisioning, SSH, or teardown confirmation timeout with guidance."""
+
+
 class LeaseState(StrEnum):
     """Lifecycle states of a managed cloud GPU lease."""
 
@@ -98,6 +133,22 @@ class LeaseState(StrEnum):
     DESTROYED = "destroyed"
     DESTROY_FAILED = "destroy_failed"
     FAILED = "failed"
+
+
+class TeardownStatus(StrEnum):
+    """Compact teardown classification for active and archived leases."""
+
+    CLEAN = "clean"
+    ACTIVE = "active"
+    EXPIRED_ACTIVE = "expired_active"
+    STALE_LOCAL = "stale_local"
+    DESTROYING = "destroying"
+    DESTROY_FAILED = "destroy_failed"
+    CLEANUP_NEEDED = "cleanup_needed"
+    DESTROYED_CONFIRMED = "destroyed_confirmed"
+    FAILED_NO_INSTANCE = "failed_no_instance"
+    ORPHAN_STILL_LIVE = "orphan_still_live"
+    NOT_FOUND = "not_found"
 
 
 class ConnectivityVerdict(StrEnum):
@@ -800,6 +851,10 @@ class LeaseRecord:
     in_container: str | None = None
     provider: str = DEFAULT_PROVIDER
     ssh_user: str = "root"
+    price_hourly: float | None = None
+    billable_minutes: int | None = None
+    max_estimated_cost_usd: float | None = None
+    account_scope: str | None = field(default=None, repr=False)
 
     def is_expired(self, now: datetime | None = None) -> bool:
         current = now or utc_now()
@@ -807,6 +862,7 @@ class LeaseRecord:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data.pop("account_scope")  # Only the active store needs the credential binding.
         data["state"] = self.state.value
         data["tags"] = list(self.tags)
         data["expected_artifacts"] = [
@@ -824,6 +880,9 @@ class LeaseRecord:
         raw_expected = data.get("expected_artifacts") or ()
         raw_audit = data.get("artifact_audit")
         ssh_user = str(data.get("ssh_user") or "root")
+        price_raw = data.get("price_hourly")
+        billable_raw = data.get("billable_minutes")
+        est_cost_raw = data.get("max_estimated_cost_usd")
         return cls(
             run_id=str(data["run_id"]),
             project=str(data["project"]),
@@ -887,6 +946,12 @@ class LeaseRecord:
             ),
             provider=str(data.get("provider") or DEFAULT_PROVIDER),
             ssh_user=ssh_user,
+            price_hourly=(float(price_raw) if price_raw is not None else None),
+            billable_minutes=(int(billable_raw) if billable_raw is not None else None),
+            max_estimated_cost_usd=(
+                float(est_cost_raw) if est_cost_raw is not None else None
+            ),
+            account_scope=data.get("account_scope"),
         )
 
 
@@ -919,9 +984,11 @@ class ReconcileReport:
     unmanaged_cloud_instance_ids: tuple[int | str, ...]
     total_cloud_instances: int
     provider: str = DEFAULT_PROVIDER
+    run_id_filter: str | None = None
+    archived_leases: tuple[LeaseRecord, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "provider": self.provider,
             "checked_at": self.checked_at,
             "project_filter": self.project_filter,
@@ -932,4 +999,251 @@ class ReconcileReport:
             "orphan_cloud_instance_ids": list(self.orphan_cloud_instance_ids),
             "unmanaged_cloud_instance_ids": list(self.unmanaged_cloud_instance_ids),
             "total_cloud_instances": self.total_cloud_instances,
+        }
+        if self.run_id_filter is not None:
+            payload["run_id_filter"] = self.run_id_filter
+        if self.archived_leases:
+            payload["archived_leases"] = [
+                lease.to_dict() for lease in self.archived_leases
+            ]
+        return payload
+
+    def to_compact_dict(self) -> dict[str, Any]:
+        """Return a token-efficient resume summary for context-loss recovery."""
+        checked_dt = parse_utc(self.checked_at)
+        cloud_by_id = {str(d.id): d for d in self.cloud_instances}
+        cloud_runs = {d.run_tag for d in self.cloud_instances if d.run_tag}
+        stale_set = set(self.stale_local_run_ids)
+
+        def _summarize_lease(lease: LeaseRecord, *, archived: bool) -> dict[str, Any]:
+            live = (
+                cloud_by_id.get(str(lease.instance_id))
+                if lease.instance_id is not None
+                else None
+            )
+            live_on_cloud = live is not None or lease.run_id in cloud_runs
+            remaining_s = int(
+                (parse_utc(lease.ttl_deadline) - checked_dt).total_seconds()
+            )
+            expired = remaining_s <= 0
+
+            audit = lease.artifact_audit
+            if audit is not None:
+                art_status = audit.status.value
+                art_present = sum(
+                    1
+                    for item in audit.items
+                    if item.status == ArtifactItemStatus.PRESENT
+                )
+                art_missing_req = [
+                    item.local_path
+                    for item in audit.items
+                    if item.required and item.status != ArtifactItemStatus.PRESENT
+                ]
+            else:
+                art_status = "pending" if lease.expected_artifacts else "not_requested"
+                art_present = 0
+                art_missing_req = []
+
+            if archived and lease.state in {LeaseState.DESTROYED, LeaseState.FAILED}:
+                if live_on_cloud:
+                    teardown_status = TeardownStatus.ORPHAN_STILL_LIVE
+                    teardown_confirmed = False
+                elif lease.state == LeaseState.FAILED:
+                    teardown_status = TeardownStatus.FAILED_NO_INSTANCE
+                    teardown_confirmed = True
+                else:
+                    teardown_status = TeardownStatus.DESTROYED_CONFIRMED
+                    teardown_confirmed = True
+            elif lease.run_id in stale_set:
+                teardown_status = TeardownStatus.STALE_LOCAL
+                teardown_confirmed = False
+            elif lease.state == LeaseState.DESTROY_FAILED:
+                teardown_status = TeardownStatus.DESTROY_FAILED
+                teardown_confirmed = False
+            elif lease.state == LeaseState.DESTROYING:
+                teardown_status = TeardownStatus.DESTROYING
+                teardown_confirmed = False
+            elif lease.state == LeaseState.FAILED:
+                teardown_status = TeardownStatus.CLEANUP_NEEDED
+                teardown_confirmed = False
+            elif expired:
+                teardown_status = TeardownStatus.EXPIRED_ACTIVE
+                teardown_confirmed = False
+            else:
+                teardown_status = TeardownStatus.ACTIVE
+                teardown_confirmed = False
+
+            entry: dict[str, Any] = {
+                "run_id": lease.run_id,
+                "project": lease.project,
+                "provider": lease.provider,
+                "state": lease.state.value,
+                "instance_id": lease.instance_id,
+                "size": lease.size,
+                "region": lease.region,
+                "image": lease.image,
+                "ttl_minutes": lease.ttl_minutes,
+                "ttl_deadline": lease.ttl_deadline,
+                "remaining_ttl_seconds": (
+                    None if archived and teardown_confirmed else remaining_s
+                ),
+                "expired": False if archived and teardown_confirmed else expired,
+                "artifact_status": art_status,
+                "artifacts_expected": len(lease.expected_artifacts),
+                "artifacts_present": art_present,
+                "artifacts_missing_required": art_missing_req,
+                "teardown_status": teardown_status.value,
+                "teardown_confirmed": teardown_confirmed,
+                "archived": archived,
+            }
+            if not (archived and teardown_confirmed):
+                # VMs may use a probed alternate port. RunPod requires a live mapping.
+                port = live.ssh_port if live else None
+                if live and port is None and lease.provider != "runpod":
+                    port = lease.ssh_port
+                entry.update(
+                    {
+                        "cloud_status": live.status if live else None,
+                        "public_ip": live.public_ipv4 if live else None,
+                        "ssh_user": lease.ssh_user,
+                        "ssh_port": port,
+                        "in_container": lease.in_container,
+                        "remote_dir": lease.remote_dir,
+                        "artifact_dir": lease.artifact_dir,
+                    }
+                )
+            if lease.price_hourly is not None:
+                entry["price_hourly"] = lease.price_hourly
+            if lease.max_estimated_cost_usd is not None:
+                entry["max_estimated_cost_usd"] = lease.max_estimated_cost_usd
+            if lease.destroyed_at is not None:
+                entry["destroyed_at"] = lease.destroyed_at
+            if lease.last_error is not None:
+                entry["last_error"] = lease.last_error
+            return entry
+
+        lease_summaries = [
+            _summarize_lease(lease, archived=False) for lease in self.active_leases
+        ] + [_summarize_lease(lease, archived=True) for lease in self.archived_leases]
+
+        archived_live = any(
+            item["archived"] and not item["teardown_confirmed"]
+            for item in lease_summaries
+        )
+        active_states = {lease.state for lease in self.active_leases}
+        if LeaseState.DESTROY_FAILED in active_states:
+            overall_status = TeardownStatus.DESTROY_FAILED
+            next_action = (
+                "Retry targeted 'amd-gpu-lease destroy <run_id> --provider "
+                f"{self.provider} --json' for failed teardown lease(s) or terminate "
+                "in the provider console."
+            )
+        elif LeaseState.DESTROYING in active_states:
+            overall_status = TeardownStatus.DESTROYING
+            next_action = (
+                "Deletion is in progress. Verify completion with "
+                f"'amd-gpu-lease status --provider {self.provider} --compact --json' "
+                "before provisioning again."
+            )
+        elif (
+            archived_live
+            or LeaseState.FAILED in active_states
+            or self.expired_run_ids
+            or self.stale_local_run_ids
+            or self.orphan_cloud_instance_ids
+        ):
+            overall_status = TeardownStatus.CLEANUP_NEEDED
+            # Unlike status, reap defaults to the current working directory.
+            project = self.project_filter
+            if not project:
+                projects = {lease["project"] for lease in lease_summaries}
+                orphan_ids = set(self.orphan_cloud_instance_ids)
+                projects.update(
+                    d.project_tag for d in self.cloud_instances if d.id in orphan_ids
+                )
+                if len(projects) == 1:
+                    project = projects.pop()
+            if project:
+                next_action = (
+                    f"Preview cleanup targets with 'amd-gpu-lease reap --provider "
+                    f"{self.provider} --project {sanitize_tag_segment(project)} "
+                    "--dry-run --json' before deleting."
+                )
+            else:
+                next_action = (
+                    f"Check project tags with 'amd-gpu-lease status --provider "
+                    f"{self.provider} --json' and preview each project's cleanup "
+                    "separately with reap --project <project> --dry-run --json."
+                )
+        elif self.active_leases:
+            overall_status = TeardownStatus.ACTIVE
+            first = self.active_leases[0]
+            current = lease_summaries[0]
+            if (
+                first.state == LeaseState.READY
+                and current["cloud_status"] == "active"
+                and first.public_ip
+                and current["public_ip"] == first.public_ip
+                and current["ssh_port"] == first.ssh_port
+                and 0 < first.ssh_port <= 65535
+            ):
+                next_action = (
+                    f"Resume work on {first.run_id} or destroy when finished with "
+                    f"'amd-gpu-lease destroy {first.run_id} --provider "
+                    f"{self.provider} --json'."
+                )
+            else:
+                next_action = (
+                    f"Check {first.run_id} ({first.state.value}) with "
+                    f"'amd-gpu-lease status --provider {self.provider} "
+                    f"--run-id {first.run_id} --compact --json' before taking action."
+                )
+        elif self.run_id_filter is not None and self.archived_leases:
+            if any(x.state == LeaseState.DESTROYED for x in self.archived_leases):
+                overall_status = TeardownStatus.DESTROYED_CONFIRMED
+                next_action = (
+                    f"Teardown is confirmed for {self.run_id_filter}; no active cloud "
+                    "instance remains."
+                )
+            else:
+                overall_status = TeardownStatus.FAILED_NO_INSTANCE
+                next_action = (
+                    f"Run {self.run_id_filter} failed before leaving a live cloud "
+                    "instance; inspect last_error before re-previewing."
+                )
+        elif self.run_id_filter is not None:
+            overall_status = TeardownStatus.NOT_FOUND
+            next_action = (
+                f"No active or archived lease matches {self.run_id_filter} on "
+                f"{self.provider}; verify the run_id or run 'amd-gpu-lease status "
+                f"--provider {self.provider} --json'."
+            )
+        else:
+            overall_status = TeardownStatus.CLEAN
+            next_action = "No active or leaked managed leases on this provider."
+
+        confirmed = overall_status in {
+            TeardownStatus.CLEAN,
+            TeardownStatus.DESTROYED_CONFIRMED,
+            TeardownStatus.FAILED_NO_INSTANCE,
+        }
+        return {
+            "provider": self.provider,
+            "checked_at": self.checked_at,
+            "project_filter": self.project_filter,
+            "run_id_filter": self.run_id_filter,
+            "teardown_status": overall_status.value,
+            "teardown_confirmed": confirmed,
+            "counts": {
+                "active_leases": len(self.active_leases),
+                "expired": len(self.expired_run_ids),
+                "stale_local": len(self.stale_local_run_ids),
+                "orphans": len(self.orphan_cloud_instance_ids),
+                "unmanaged": len(self.unmanaged_cloud_instance_ids),
+                "total_cloud": self.total_cloud_instances,
+            },
+            "leases": lease_summaries,
+            "orphan_cloud_instance_ids": list(self.orphan_cloud_instance_ids),
+            "next_action": next_action,
         }

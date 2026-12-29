@@ -41,6 +41,35 @@ def test_shared_watchdog_defaults_and_cli_opt_out(
     assert not local_cloud.droplets
 
 
+@pytest.mark.parametrize("change", ["token", "endpoint"])
+def test_cli_cannot_confirm_absence_after_account_change(
+    local_cloud: FakeDevCloudTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change: str,
+) -> None:
+    local_cloud.transient_errors[("POST", "/v2/droplets")] = [504]
+    mgr = sdk.load_manager(watchdog=False)
+    with pytest.raises(sdk.ProviderAPIError):
+        mgr.up(project="unknown")
+    (lease,) = mgr.store.list_active()
+    command = ["destroy", lease.run_id, "--confirm-absent", "--json"]
+    with monkeypatch.context() as changed:
+        if change == "token":
+            changed.setenv("AMD_DEVCLOUD_TOKEN", "other-account")
+        else:
+            changed.setenv("AMD_DEVCLOUD_API_URL", local_cloud.base_url + "/different")
+        assert main(command) == 1
+        failure = json.loads(capsys.readouterr().out)
+        assert failure["error_code"] == "LEASE_SCOPE_UNVERIFIED"
+        assert not failure["safe_to_provision"]
+        assert mgr.store.list_active() == [lease]
+    assert main(command) == 0
+    assert "account_scope" not in capsys.readouterr().out
+    assert not mgr.store.list_active()
+    assert not any(method == "DELETE" for method, _, _ in local_cloud.requests_log)
+
+
 @pytest.mark.parametrize("min_fd", [0, 1024])
 def test_detached_watchdog_outlives_sdk_and_uses_custom_paths(
     tmp_path: Path,

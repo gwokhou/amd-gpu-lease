@@ -25,7 +25,12 @@ from amd_gpu_lease.artifacts import (
     merge_expected_artifacts,
     normalize_expected_artifacts,
 )
-from amd_gpu_lease.config import LeaseConfig, inspect_token_source, redact_proxy_url
+from amd_gpu_lease.config import (
+    ConfigError,
+    LeaseConfig,
+    inspect_token_source,
+    redact_proxy_url,
+)
 from amd_gpu_lease.connectivity import (
     build_user_data,
     local_ssh_pub_identities,
@@ -33,8 +38,13 @@ from amd_gpu_lease.connectivity import (
     resolve_local_pub_key,
     resolve_matching_local_ssh_key,
 )
-from amd_gpu_lease.http_client import ProviderAPIError, ProviderNotFoundError
+from amd_gpu_lease.http_client import (
+    ProviderAPIError,
+    ProviderAuthError,
+    ProviderNotFoundError,
+)
 from amd_gpu_lease.models import (
+    DEFAULT_PROVIDER,
     MANAGED_BY_TAG,
     PROJECT_TAG_PREFIX,
     RUN_TAG_PREFIX,
@@ -44,11 +54,16 @@ from amd_gpu_lease.models import (
     ConnectivityReport,
     ConnectivityVerdict,
     ExpectedArtifact,
+    FailureGuidance,
     GPUSize,
+    GuidedError,
     ImageInfo,
     InstanceInfo,
     LeaseRecord,
+    LeaseRuntimeError,
     LeaseState,
+    LeaseTimeoutError,
+    LeaseValueError,
     ProviderCapability,
     ReconcileReport,
     RemoteRunResult,
@@ -143,9 +158,10 @@ class RunOutcome:
     verify_stderr: str = ""
     kept_for_debug: bool = False
     error: str | None = None
+    failure: FailureGuidance | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "ok": self.ok,
             "lease": self.lease.to_dict(),
             "remote_result": (
@@ -162,6 +178,128 @@ class RunOutcome:
             "kept_for_debug": self.kept_for_debug,
             "error": self.error,
         }
+        if self.failure is not None:
+            payload.update(self.failure.to_dict())
+        return payload
+
+
+def _estimate_lease_cost(
+    size_obj: GPUSize, ttl_minutes: int, min_billable_minutes: int
+) -> tuple[float | None, int, float | None]:
+    price_hourly = size_obj.price_hourly if size_obj.price_hourly > 0 else None
+    billable_minutes = max(ttl_minutes, min_billable_minutes)
+    max_cost = (
+        round(price_hourly * (billable_minutes / 60.0), 4)
+        if price_hourly is not None
+        else None
+    )
+    return price_hourly, billable_minutes, max_cost
+
+
+def classify_failure(
+    exc: BaseException,
+    *,
+    provider: str | None = None,
+    subcommand: str | None = None,
+) -> FailureGuidance:
+    """Return structured recovery guidance for an exception without guessing auth."""
+    if isinstance(exc, GuidedError):
+        return exc.guidance
+    if isinstance(exc, ProviderAPIError) and exc.guidance is not None:
+        return exc.guidance
+    prov = provider or DEFAULT_PROVIDER
+    # With no SDK call context this could be a failed cleanup or status check.
+    safe_after_api_error = subcommand in {
+        "providers",
+        "init",
+        "offers",
+        "serve-catalog",
+        "doctor",
+        "catalog",
+    }
+    safe_after_input_error = safe_after_api_error or subcommand in {"up", "run"}
+    if isinstance(exc, KeyboardInterrupt):
+        return FailureGuidance(
+            error_code="INTERRUPTED",
+            retryable=False,
+            safe_to_provision=False,
+            next_action=(
+                f"Run 'amd-gpu-lease status --provider {prov} --json' to verify "
+                "whether any managed lease remains active before taking further action."
+            ),
+        )
+    if isinstance(exc, ConfigError):
+        check = "doctor" if safe_after_input_error else "status"
+        return FailureGuidance(
+            error_code="CONFIG_ERROR",
+            retryable=False,
+            safe_to_provision=safe_after_input_error,
+            next_action=(
+                f"Fix local configuration or run 'amd-gpu-lease init --provider "
+                f"{prov}' and verify with 'amd-gpu-lease {check} --provider "
+                f"{prov} --json'."
+            ),
+        )
+    if isinstance(exc, ProviderAuthError):
+        return FailureGuidance(
+            error_code="AUTH_ERROR",
+            retryable=False,
+            safe_to_provision=False,
+            next_action=(
+                f"Check token validity and minimal scopes with "
+                f"'amd-gpu-lease init --provider {prov} --print-scopes' and "
+                f"'amd-gpu-lease doctor --provider {prov} --json'."
+            ),
+        )
+    if isinstance(exc, ProviderNotFoundError):
+        return FailureGuidance(
+            error_code="PROVIDER_NOT_FOUND",
+            retryable=False,
+            safe_to_provision=safe_after_api_error,
+            next_action=(
+                f"Run 'amd-gpu-lease status --provider {prov} --json' to reconcile "
+                "current cloud instances before retrying."
+            ),
+        )
+    if isinstance(exc, ProviderAPIError):
+        return FailureGuidance(
+            error_code="PROVIDER_API_ERROR",
+            retryable=_is_transient_api_error(exc),
+            safe_to_provision=safe_after_api_error,
+            next_action=(
+                f"Run 'amd-gpu-lease status --provider {prov} --json' to verify "
+                "provider state before deciding whether to retry."
+            ),
+        )
+    if isinstance(exc, TimeoutError):
+        return FailureGuidance(
+            error_code="TIMEOUT",
+            retryable=True,
+            safe_to_provision=safe_after_api_error,
+            next_action=(
+                f"Run 'amd-gpu-lease status --provider {prov} --json' to verify "
+                "instance and billing state before retrying."
+            ),
+        )
+    if isinstance(exc, ValueError):
+        return FailureGuidance(
+            error_code="INVALID_REQUEST",
+            retryable=False,
+            safe_to_provision=safe_after_input_error,
+            next_action=(
+                "Correct the invalid parameter or spec and re-run with '--dry-run' "
+                "before provisioning."
+            ),
+        )
+    return FailureGuidance(
+        error_code="INTERNAL_ERROR",
+        retryable=False,
+        safe_to_provision=False,
+        next_action=(
+            f"Inspect the error and run 'amd-gpu-lease status --provider {prov} "
+            "--json' before taking further action."
+        ),
+    )
 
 
 def _is_amd_gpu_image(image: ImageInfo) -> bool:
@@ -180,6 +318,27 @@ def _is_amd_gpu_image(image: ImageInfo) -> bool:
         "jupyter",
     )
     return any(kw in haystack for kw in keywords)
+
+
+def _orphan_instances(
+    leases: Sequence[LeaseRecord], instances: Sequence[InstanceInfo]
+) -> list[InstanceInfo]:
+    """A visible instance may still be waiting for its ID to reach local storage."""
+    local_ids = {
+        str(lease.instance_id) for lease in leases if lease.instance_id is not None
+    }
+    provisioning_runs = {
+        lease.run_id
+        for lease in leases
+        if lease.state == LeaseState.PROVISIONING and lease.instance_id is None
+    }
+    return [
+        inst
+        for inst in instances
+        if inst.is_managed
+        and str(inst.id) not in local_ids
+        and inst.run_tag not in provisioning_runs
+    ]
 
 
 def _new_run_id() -> str:
@@ -568,7 +727,7 @@ class LeaseManager:
         token_source, _ = inspect_token_source(
             self.config.credentials_path, provider=self.provider_name
         )
-        return {
+        result: dict[str, Any] = {
             "ok": ok,
             "defaults_ready": defaults_ready,
             "provider": self.provider_name,
@@ -605,6 +764,31 @@ class LeaseManager:
             "active_local_leases": active_local,
             "active_cloud_instances": len(cloud_instances),
         }
+        if not ok:
+            if account.status != "active":
+                doc_guidance = FailureGuidance(
+                    error_code="ACCOUNT_NOT_ACTIVE",
+                    retryable=False,
+                    safe_to_provision=False,
+                    next_action=(
+                        f"Verify account status ({account.status!r}) in the "
+                        f"{self.provider_name} console before provisioning."
+                    ),
+                )
+            else:
+                doc_guidance = FailureGuidance(
+                    error_code="SSH_KEY_NOT_FOUND",
+                    retryable=False,
+                    safe_to_provision=False,
+                    next_action=(
+                        f"Upload a local SSH public key to {self.provider_name} "
+                        "or update default_ssh_key_path, then re-run "
+                        f"'amd-gpu-lease doctor --provider {self.provider_name} "
+                        "--json'."
+                    ),
+                )
+            result.update(doc_guidance.to_dict())
+        return result
 
     def catalog(self, *, include_all_images: bool = False) -> dict[str, Any]:
         """List available GPU sizes, regions, ROCm/AI images, and SSH keys."""
@@ -652,23 +836,33 @@ class LeaseManager:
             "ssh_keys": ssh_entries,
         }
 
-    def status(self, *, project: str | None = None) -> ReconcileReport:
+    def status(
+        self, *, project: str | None = None, run_id: str | None = None
+    ) -> ReconcileReport:
         """Reconcile active local leases against live cloud instances."""
         proj_filter = sanitize_tag_segment(project) if project else None
-        all_leases = self.store.list_active(provider=self.provider_name)
         cloud_instances = self.client.list_instances()
+        # A concurrent POST may already be visible before its ID is saved.
+        # Read reservations after the inventory and match those runs by tag.
+        all_leases = self.store.list_active(provider=self.provider_name)
         cloud_by_id = {str(d.id): d for d in cloud_instances}
-        local_ids = {
-            str(lease.instance_id)
-            for lease in all_leases
-            if lease.instance_id is not None
-        }
 
         scoped_leases = [
             lease
             for lease in all_leases
-            if proj_filter is None or lease.project == proj_filter
+            if (proj_filter is None or lease.project == proj_filter)
+            and (run_id is None or lease.run_id == run_id)
         ]
+        archived_leases: list[LeaseRecord] = []
+        if run_id is not None and not scoped_leases:
+            archived = self.store.load_archived(run_id)
+            if (
+                archived is not None
+                and archived.provider == self.provider_name
+                and (proj_filter is None or archived.project == proj_filter)
+            ):
+                archived_leases.append(archived)
+
         now = utc_now()
         expired_ids = [lease.run_id for lease in scoped_leases if lease.is_expired(now)]
         stale_ids = [
@@ -679,10 +873,9 @@ class LeaseManager:
         ]
         orphan_ids = [
             d.id
-            for d in cloud_instances
-            if d.is_managed
-            and str(d.id) not in local_ids
-            and (proj_filter is None or project_tag_matches(d.project_tag, proj_filter))
+            for d in _orphan_instances(all_leases, cloud_instances)
+            if (proj_filter is None or project_tag_matches(d.project_tag, proj_filter))
+            and (run_id is None or d.run_tag == run_id)
         ]
         unmanaged_ids = [d.id for d in cloud_instances if not d.is_managed]
         return ReconcileReport(
@@ -696,6 +889,8 @@ class LeaseManager:
             unmanaged_cloud_instance_ids=tuple(unmanaged_ids),
             total_cloud_instances=len(cloud_instances),
             provider=self.provider_name,
+            run_id_filter=run_id,
+            archived_leases=tuple(archived_leases),
         )
 
     def _check_concurrency_locked(self, *, allow_multiple: bool) -> None:
@@ -721,10 +916,21 @@ class LeaseManager:
                     continue
             active.append(f"{lease.provider}:{lease.run_id}")
         if len(active) >= self.config.max_concurrent_instances:
-            raise RuntimeError(
+            raise LeaseRuntimeError(
                 f"Refusing to provision on {self.provider_name}: {len(active)} "
                 f"managed lease(s) already active ({', '.join(active)}). "
-                "Reconcile first or pass --allow-multiple"
+                "Reconcile first or pass --allow-multiple",
+                guidance=FailureGuidance(
+                    error_code="CONCURRENCY_LIMIT_REACHED",
+                    retryable=False,
+                    safe_to_provision=False,
+                    next_action=(
+                        f"Run 'amd-gpu-lease status --provider {self.provider_name} "
+                        "--json' to inspect active or stale leases; do not delete "
+                        "pre-existing leases or pass --allow-multiple without "
+                        "explicit user authorization."
+                    ),
+                ),
             )
 
     def _validate_preflight(
@@ -738,8 +944,17 @@ class LeaseManager:
         allow_multiple: bool,
     ) -> tuple[SSHKeyInfo | None, Path, GPUSize]:
         if not (1 <= ttl_minutes <= self.config.max_ttl_minutes):
-            raise ValueError(
-                f"ttl_minutes={ttl_minutes} outside [1, {self.config.max_ttl_minutes}]"
+            raise LeaseValueError(
+                f"ttl_minutes={ttl_minutes} outside [1, {self.config.max_ttl_minutes}]",
+                guidance=FailureGuidance(
+                    error_code="INVALID_TTL",
+                    retryable=False,
+                    safe_to_provision=True,
+                    next_action=(
+                        f"Set --ttl between 1 and {self.config.max_ttl_minutes} "
+                        "minutes and re-run with '--dry-run'."
+                    ),
+                ),
             )
         self._check_concurrency_locked(allow_multiple=allow_multiple)
 
@@ -747,8 +962,19 @@ class LeaseManager:
             (r for r in self.client.list_regions() if r.slug == region), None
         )
         if reg_obj is None or not reg_obj.available:
-            raise ValueError(
-                f"Region {region!r} is unavailable or unknown on {self.provider_name}"
+            raise LeaseValueError(
+                f"Region {region!r} is unavailable or unknown on {self.provider_name}",
+                guidance=FailureGuidance(
+                    error_code="REGION_UNAVAILABLE",
+                    retryable=False,
+                    safe_to_provision=True,
+                    next_action=(
+                        f"Run 'amd-gpu-lease offers --provider {self.provider_name} "
+                        "--refresh --strict --json' or 'amd-gpu-lease catalog "
+                        f"--provider {self.provider_name} --json' to pick an "
+                        "available region."
+                    ),
+                ),
             )
 
         sizes = self.client.list_sizes()
@@ -762,16 +988,36 @@ class LeaseManager:
             None,
         )
         if size_obj is None or not size_obj.available_in(region):
-            raise ValueError(
+            raise LeaseValueError(
                 f"Size {size!r} is unavailable in region {region!r} on "
-                f"{self.provider_name}"
+                f"{self.provider_name}",
+                guidance=FailureGuidance(
+                    error_code="SIZE_UNAVAILABLE",
+                    retryable=False,
+                    safe_to_provision=True,
+                    next_action=(
+                        f"Run 'amd-gpu-lease offers --provider {self.provider_name} "
+                        "--refresh --strict --json' to check live stock and obtain "
+                        "explicit approval before changing GPU count or SKU."
+                    ),
+                ),
             )
 
         img_ok, _ = self._is_image_valid(image, region, self.client.list_images())
         if not img_ok:
-            raise ValueError(
+            raise LeaseValueError(
                 f"Image {image!r} is unavailable in region {region!r} on "
-                f"{self.provider_name}"
+                f"{self.provider_name}",
+                guidance=FailureGuidance(
+                    error_code="IMAGE_UNAVAILABLE",
+                    retryable=False,
+                    safe_to_provision=True,
+                    next_action=(
+                        f"Run 'amd-gpu-lease catalog --provider {self.provider_name} "
+                        f"--all-images --json' to select an image available in "
+                        f"region {region!r}."
+                    ),
+                ),
             )
         if self.capability.provision_mode == "container_pod":
             local_pair = resolve_local_pub_key(self.config.default_ssh_key_path)
@@ -789,7 +1035,19 @@ class LeaseManager:
         if ssh_key_id is not None:
             found = next((k for k in cloud_keys if str(k.id) == str(ssh_key_id)), None)
             if found is None:
-                raise ValueError(f"Cloud SSH key id={ssh_key_id} not found")
+                raise LeaseValueError(
+                    f"Cloud SSH key id={ssh_key_id} not found",
+                    guidance=FailureGuidance(
+                        error_code="SSH_KEY_NOT_FOUND",
+                        retryable=False,
+                        safe_to_provision=True,
+                        next_action=(
+                            f"Run 'amd-gpu-lease catalog --provider "
+                            f"{self.provider_name} --json' to inspect registered "
+                            "cloud SSH keys."
+                        ),
+                    ),
+                )
             matched_pair = resolve_matching_local_ssh_key(
                 self.config.default_ssh_key_path, [found]
             )
@@ -803,12 +1061,74 @@ class LeaseManager:
             self.config.default_ssh_key_path, cloud_keys
         )
         if matched_pair is None:
-            raise RuntimeError(
+            raise LeaseRuntimeError(
                 f"No cloud SSH key on {self.provider_name} matches any local key in "
                 f"{self.config.default_ssh_key_path.parent} "
-                f"(default: {self.config.default_ssh_key_path})"
+                f"(default: {self.config.default_ssh_key_path})",
+                guidance=FailureGuidance(
+                    error_code="SSH_KEY_NOT_FOUND",
+                    retryable=False,
+                    safe_to_provision=True,
+                    next_action=(
+                        f"Run 'amd-gpu-lease doctor --provider {self.provider_name} "
+                        "--json' and upload a matching SSH public key before "
+                        "provisioning."
+                    ),
+                ),
             )
         return matched_pair
+
+    def _find_run_instance(self, run_id: str) -> InstanceInfo | None:
+        matches = self.client.list_instances(tag_name=f"{RUN_TAG_PREFIX}{run_id}")
+        if not matches:
+            return None
+        if len(matches) != 1 or matches[0].run_tag != run_id:
+            raise ProviderAPIError(None, f"Ambiguous instance lookup for run {run_id}")
+        return matches[0]
+
+    def _require_cleanup_scope(
+        self, lease: LeaseRecord, inventory: Sequence[InstanceInfo] | None = None
+    ) -> None:
+        """Only the original account can prove absence by a negative lookup."""
+        if lease.account_scope and secrets.compare_digest(
+            lease.account_scope, self.client.lease_scope(lease.run_id)
+        ):
+            return
+        # Old records and rotated credentials need positive evidence of ownership.
+        if lease.instance_id is not None:
+            if inventory is None:
+                inventory = self.client.list_instances()
+            matches = [vm for vm in inventory if vm.run_tag == lease.run_id]
+            if len(matches) == 1 and str(matches[0].id) == str(lease.instance_id):
+                return
+        raise LeaseRuntimeError(
+            f"Cannot verify the original account for lease {lease.run_id}",
+            guidance=FailureGuidance(
+                error_code="LEASE_SCOPE_UNVERIFIED",
+                retryable=False,
+                safe_to_provision=False,
+                next_action=(
+                    f"Restore the original {self.provider_name} credentials, API "
+                    "endpoint and team. Check the instance in the provider console "
+                    f"and verify run {lease.run_id} before cleanup."
+                ),
+            ),
+        )
+
+    def _unconfirmed_guidance(self, run_id: str) -> FailureGuidance:
+        destroy = f"amd-gpu-lease destroy {run_id} --provider {self.provider_name}"
+        return FailureGuidance(
+            error_code="PROVISION_UNCONFIRMED",
+            retryable=False,
+            safe_to_provision=False,
+            next_action=(
+                "Do NOT repeat creation. Check the provider console and run "
+                f"'amd-gpu-lease status --provider {self.provider_name} "
+                f"--run-id {run_id} --json'. If the instance exists, clean up "
+                f"with '{destroy}'. Only after independently verifying that no "
+                f"instance was created, run '{destroy} --confirm-absent'."
+            ),
+        )
 
     def _create_or_recover(
         self,
@@ -819,7 +1139,6 @@ class LeaseManager:
         user_data: str | None,
         public_key_text: str | None,
     ) -> InstanceInfo:
-        run_tag = f"{RUN_TAG_PREFIX}{record.run_id}"
         ssh_keys = [ssh_key_id] if ssh_key_id is not None else []
         try:
             return self.client.create_instance(
@@ -840,19 +1159,27 @@ class LeaseManager:
                     archive=True,
                     last_error=str(exc),
                 )
+                if not isinstance(exc, ProviderAuthError):
+                    exc.guidance = FailureGuidance(
+                        error_code="PROVISION_REJECTED",
+                        retryable=False,
+                        safe_to_provision=True,
+                        next_action=(
+                            f"Inspect the provider error and run 'amd-gpu-lease "
+                            f"doctor --provider {self.provider_name} --json' or "
+                            "re-run with '--dry-run' before retrying."
+                        ),
+                    )
                 raise
             try:
-                matches = self.client.list_instances(tag_name=run_tag)
+                match = self._find_run_instance(record.run_id)
             except ProviderAPIError:
-                self._update_lease(
-                    record, LeaseState.FAILED, archive=False, last_error=str(exc)
-                )
-                raise exc from None
-            if matches:
-                return matches[0]
-            self._update_lease(
-                record, LeaseState.FAILED, archive=True, last_error=str(exc)
-            )
+                match = None
+            if match is not None:
+                return match
+            # The list may lag a successful POST. Keep the concurrency slot.
+            self._update_lease(record, LeaseState.FAILED, last_error=str(exc))
+            exc.guidance = self._unconfirmed_guidance(record.run_id)
             raise
 
     def _poll_instance(
@@ -977,7 +1304,7 @@ class LeaseManager:
             remote_dir=eff_remote_dir,
         )
         with self.store.locked():
-            matched_key, effective_key_path, _ = self._validate_preflight(
+            matched_key, effective_key_path, size_obj = self._validate_preflight(
                 region=region,
                 size=size,
                 image=image,
@@ -985,11 +1312,15 @@ class LeaseManager:
                 ssh_key_id=spec.ssh_key_id,
                 allow_multiple=spec.allow_multiple,
             )
+            price_hourly, billable_minutes, max_cost = _estimate_lease_cost(
+                size_obj, ttl_minutes, self.capability.minimum_billable_minutes
+            )
             now = utc_now()
             run_id = _new_run_id()
             ssh_user = self._default_ssh_user()
             record = LeaseRecord(
                 run_id=run_id,
+                account_scope=self.client.lease_scope(run_id),
                 project=proj_tag,
                 state=LeaseState.PROVISIONING,
                 created_at=format_utc(now),
@@ -1015,6 +1346,9 @@ class LeaseManager:
                 in_container=spec.in_container,
                 provider=self.provider_name,
                 ssh_user=ssh_user,
+                price_hourly=price_hourly,
+                billable_minutes=billable_minutes,
+                max_estimated_cost_usd=max_cost,
             )
             self.store.save(record)
             return record, matched_key
@@ -1063,12 +1397,8 @@ class LeaseManager:
             ssh_key_id=eff_spec.ssh_key_id,
             allow_multiple=eff_spec.allow_multiple,
         )
-        price_hourly = size_obj.price_hourly if size_obj.price_hourly > 0 else None
-        billable_minutes = max(res_ttl, self.capability.minimum_billable_minutes)
-        max_cost = (
-            round(price_hourly * (billable_minutes / 60.0), 4)
-            if price_hourly is not None
-            else None
+        price_hourly, billable_minutes, max_cost = _estimate_lease_cost(
+            size_obj, res_ttl, self.capability.minimum_billable_minutes
         )
         return {
             "ok": True,
@@ -1158,13 +1488,64 @@ class LeaseManager:
                 record = self._wait_active(record)
                 return self._probe_ssh_port(record)
         except BaseException as exc:
+            if (
+                isinstance(exc, ProviderAPIError)
+                and exc.guidance is not None
+                and exc.guidance.error_code == "PROVISION_UNCONFIRMED"
+            ):
+                # No watchdog exists yet. Retry only the lookup for rollback,
+                # never the POST. Keep the failed reservation if still uncertain.
+                try:
+                    match = self._find_run_instance(record.run_id)
+                except ProviderAPIError:
+                    raise exc from None
+                if match is None:
+                    raise
+                record = replace(record, instance_id=match.id)
             if self.store.load(record.run_id) is not None:
                 rb_err = self._rollback_destroy(record, str(exc) or type(exc).__name__)
                 if rb_err is not None:
-                    raise RuntimeError(
+                    raise LeaseRuntimeError(
                         f"{exc}; ROLLBACK DESTROY FAILED: {rb_err}; "
-                        f"run 'amd-gpu-lease reap --provider {self.provider_name}'"
+                        f"run 'amd-gpu-lease destroy {record.run_id} "
+                        f"--provider {self.provider_name}'",
+                        guidance=FailureGuidance(
+                            error_code="ROLLBACK_DESTROY_FAILED",
+                            retryable=False,
+                            safe_to_provision=False,
+                            next_action=(
+                                f"Billing risk remains for {record.run_id}. Do NOT "
+                                "provision a replacement. Run 'amd-gpu-lease destroy "
+                                f"{record.run_id} --provider {self.provider_name} "
+                                "--json' and confirm absence in 'amd-gpu-lease "
+                                f"status --provider {self.provider_name} --json' "
+                                "(or terminate in the provider console)."
+                            ),
+                        ),
                     ) from exc
+                if not isinstance(exc, (KeyboardInterrupt, ProviderAuthError)):
+                    code = (
+                        exc.guidance.error_code
+                        if isinstance(exc, GuidedError)
+                        else "PROVISION_ROLLED_BACK"
+                    )
+                    rb_guidance = FailureGuidance(
+                        error_code=code,
+                        retryable=True,
+                        safe_to_provision=True,
+                        next_action=(
+                            f"Provisioning failed and {record.run_id} was rolled "
+                            "back (404 confirmed). Verify with 'amd-gpu-lease "
+                            f"status --provider {self.provider_name} --json' "
+                            "before deciding whether to retry."
+                        ),
+                    )
+                    if isinstance(exc, (GuidedError, ProviderAPIError)):
+                        exc.guidance = rb_guidance
+                    elif isinstance(exc, TimeoutError):
+                        raise LeaseTimeoutError(str(exc), guidance=rb_guidance) from exc
+                    elif isinstance(exc, RuntimeError):
+                        raise LeaseRuntimeError(str(exc), guidance=rb_guidance) from exc
             raise
 
     def up(
@@ -1240,8 +1621,18 @@ class LeaseManager:
             and target_str.strip()
         ):
             return None, target_str.strip()
-        raise ValueError(
-            f"No active lease or instance ID on {self.provider_name} matches {target!r}"
+        raise LeaseValueError(
+            f"No active lease or instance ID on {self.provider_name} "
+            f"matches {target!r}",
+            guidance=FailureGuidance(
+                error_code="TARGET_NOT_FOUND",
+                retryable=False,
+                safe_to_provision=False,
+                next_action=(
+                    f"Run 'amd-gpu-lease status --provider {self.provider_name} "
+                    "--json' to inspect exact run_id and instance_id values."
+                ),
+            ),
         )
 
     def _sync_container_to_host_best_effort(
@@ -1388,9 +1779,31 @@ class LeaseManager:
                     )
                 if isinstance(exc, KeyboardInterrupt):
                     raise
-                raise RuntimeError(
+                target_ref = lease.run_id if lease is not None else str(instance_id)
+                retryable = isinstance(exc, TimeoutError) or (
+                    isinstance(exc, ProviderAPIError) and _is_transient_api_error(exc)
+                )
+                if isinstance(exc, ProviderAPIError) and exc.status_code in {401, 403}:
+                    recovery = "Restore credentials and read/delete permissions before"
+                elif retryable:
+                    recovery = "Retry"
+                else:
+                    recovery = "Resolve the provider error before"
+                raise LeaseRuntimeError(
                     f"Failed to confirm 404 destruction of instance "
-                    f"{instance_id} on {self.provider_name}: {exc}"
+                    f"{instance_id} on {self.provider_name}: {exc}",
+                    guidance=FailureGuidance(
+                        error_code="DESTROY_UNCONFIRMED",
+                        retryable=retryable,
+                        safe_to_provision=False,
+                        next_action=(
+                            f"Billing risk remains for {target_ref}. {recovery} "
+                            f"'amd-gpu-lease destroy {target_ref} --provider "
+                            f"{self.provider_name} --json' and confirm absence in "
+                            f"'amd-gpu-lease status --provider {self.provider_name} "
+                            "--json' (or terminate in the provider console)."
+                        ),
+                    ),
                 ) from exc
 
     def destroy(
@@ -1401,9 +1814,24 @@ class LeaseManager:
         salvage_dir: Path | None = None,
         salvage_artifacts: Sequence[ExpectedArtifact | str] = (),
         skip_salvage: bool = False,
+        confirm_absent: bool = False,
     ) -> LeaseRecord | dict[str, Any]:
-        """Salvage declared artifacts, delete instance, and confirm HTTP 404."""
+        """Destroy and confirm 404, or attest an unresolved run created no instance."""
         lease, instance_id = self._resolve_destroy_target(target)
+        if confirm_absent and (
+            lease is None
+            or instance_id is not None
+            or not (
+                lease.state == LeaseState.FAILED
+                or (lease.state == LeaseState.PROVISIONING and lease.is_expired())
+            )
+        ):
+            raise ValueError(
+                "--confirm-absent requires a failed or expired provisioning run "
+                "with no instance ID"
+            )
+        if lease is not None and (instance_id is not None or confirm_absent):
+            self._require_cleanup_scope(lease)
         eff_salvage_dir = salvage_dir or (
             Path(lease.artifact_dir) if lease and lease.artifact_dir else None
         )
@@ -1415,17 +1843,19 @@ class LeaseManager:
             ),
         )
         if lease is not None and instance_id is None:
-            matches = self.client.list_instances(
-                tag_name=f"{RUN_TAG_PREFIX}{lease.run_id}"
-            )
-            if not matches:
-                return self._update_lease(
-                    lease,
-                    LeaseState.DESTROYED,
-                    archive=True,
-                    destroyed_at=format_utc(utc_now()),
+            match = self._find_run_instance(lease.run_id)
+            if match is None:
+                if confirm_absent:
+                    return self._update_lease(lease, LeaseState.FAILED, archive=True)
+                # Only suggest --confirm-absent if it could verify this account.
+                self._require_cleanup_scope(lease)
+            if confirm_absent or match is None:
+                reason = "an instance was found" if match else "no instance visible yet"
+                raise LeaseRuntimeError(
+                    f"Creation unconfirmed for {lease.run_id}: {reason}",
+                    guidance=self._unconfirmed_guidance(lease.run_id),
                 )
-            instance_id = matches[0].id
+            instance_id = match.id
             lease = self._update_lease(
                 lease, LeaseState.DESTROYING, instance_id=instance_id
             )
@@ -1495,40 +1925,35 @@ class LeaseManager:
             self._sleep(min(2.0, max(0.2, deadline - self._clock())))
 
     def _classify_reap_targets(
-        self, report: ReconcileReport, *, include_active: bool, dry_run: bool
-    ) -> tuple[list[str], list[str | int], list[str]]:
-        cloud_ids = {str(d.id) for d in report.cloud_instances}
+        self, report: ReconcileReport, *, include_active: bool
+    ) -> tuple[list[LeaseRecord], list[str | int], list[str]]:
         stale_set = set(report.stale_local_run_ids)
-        stale_archived: list[str] = []
+        stale_leases: list[LeaseRecord] = []
         destroy_targets: list[str | int] = []
         skipped_active: list[str] = []
 
         for lease in report.active_leases:
-            if lease.run_id in stale_set:
-                stale_archived.append(lease.run_id)
-                if not dry_run:
-                    self._update_lease(
-                        lease,
-                        LeaseState.DESTROYED,
-                        archive=True,
-                        destroyed_at=format_utc(utc_now()),
-                    )
-                continue
-            if lease.instance_id is None or str(lease.instance_id) in cloud_ids:
-                should_reap = (
-                    include_active
-                    or lease.is_expired()
-                    or lease.state
-                    in {
-                        LeaseState.FAILED,
-                        LeaseState.DESTROY_FAILED,
-                        LeaseState.DESTROYING,
-                    }
-                )
-                if should_reap:
-                    destroy_targets.append(lease.run_id)
-                else:
-                    skipped_active.append(lease.run_id)
+            if lease.instance_id is not None:
+                self._require_cleanup_scope(lease, report.cloud_instances)
+            if lease.run_id in stale_set and lease.instance_id is not None:
+                # A list omission can be temporary. Only a direct lookup can
+                # confirm absence. Finish all lookups before mutating any lease.
+                try:
+                    live = self.client.get_instance(lease.instance_id)
+                except ProviderNotFoundError:
+                    stale_leases.append(lease)
+                    continue
+                if str(live.id) != str(lease.instance_id):
+                    raise ProviderAPIError(None, "Unexpected instance ID during reap")
+            if (
+                include_active
+                or lease.is_expired()
+                or lease.state
+                in {LeaseState.FAILED, LeaseState.DESTROY_FAILED, LeaseState.DESTROYING}
+            ):
+                destroy_targets.append(lease.run_id)
+            else:
+                skipped_active.append(lease.run_id)
 
         targeted_runs = {str(t) for t in destroy_targets}
         cloud_by_id = {str(d.id): d for d in report.cloud_instances}
@@ -1537,18 +1962,13 @@ class LeaseManager:
             if inst is not None and inst.run_tag in targeted_runs:
                 continue
             destroy_targets.append(orphan_id)
-        return stale_archived, destroy_targets, skipped_active
+        return stale_leases, destroy_targets, skipped_active
 
     def _other_project_reapables(
         self, report: ReconcileReport, scope_project: str
     ) -> tuple[int, list[str]]:
         all_leases = self.store.list_active(provider=self.provider_name)
         cloud_ids = {str(d.id) for d in report.cloud_instances}
-        local_ids = {
-            str(lease.instance_id)
-            for lease in all_leases
-            if lease.instance_id is not None
-        }
         now = utc_now()
         projects: set[str] = set()
         count = 0
@@ -1566,12 +1986,8 @@ class LeaseManager:
             ):
                 count += 1
                 projects.add(lease.project)
-        for inst in report.cloud_instances:
-            if (
-                inst.is_managed
-                and str(inst.id) not in local_ids
-                and not project_tag_matches(inst.project_tag, scope_project)
-            ):
+        for inst in _orphan_instances(all_leases, report.cloud_instances):
+            if not project_tag_matches(inst.project_tag, scope_project):
                 count += 1
                 projects.add(inst.project_tag or "unknown")
         return count, sorted(projects)
@@ -1587,8 +2003,8 @@ class LeaseManager:
         """Destroy expired, failed, or orphaned managed leases and instances."""
         scope_project = None if all_projects else project
         report = self.status(project=scope_project)
-        stale_archived, destroy_targets, skipped_active = self._classify_reap_targets(
-            report, include_active=include_active, dry_run=dry_run
+        stale_leases, destroy_targets, skipped_active = self._classify_reap_targets(
+            report, include_active=include_active
         )
         other_count = 0
         other_projects: list[str] = []
@@ -1597,19 +2013,32 @@ class LeaseManager:
                 report, report.project_filter
             )
         destroyed: list[str | int] = []
-        errors: list[dict[str, str]] = []
+        errors: list[dict[str, Any]] = []
         if not dry_run:
+            for lease in stale_leases:
+                self._update_lease(
+                    lease,
+                    LeaseState.DESTROYED,
+                    archive=True,
+                    destroyed_at=format_utc(utc_now()),
+                )
             for target in destroy_targets:
                 try:
                     self.destroy(target)
                     destroyed.append(target)
                 except Exception as exc:
-                    errors.append({"target": str(target), "error": str(exc)})
-        return {
+                    g = classify_failure(
+                        exc, provider=self.provider_name, subcommand="reap"
+                    )
+                    errors.append(
+                        {"target": str(target), "error": str(exc), **g.to_dict()}
+                    )
+        payload: dict[str, Any] = {
+            "ok": not errors,
             "provider": self.provider_name,
             "dry_run": dry_run,
             "scope_project": report.project_filter,
-            "stale_archived": stale_archived,
+            "stale_archived": [lease.run_id for lease in stale_leases],
             "destroy_targets": [str(t) for t in destroy_targets],
             "destroyed": [str(t) for t in destroyed],
             "skipped_active": skipped_active,
@@ -1617,6 +2046,34 @@ class LeaseManager:
             "other_projects_with_reapable": other_projects,
             "errors": errors,
         }
+        if errors:
+            retry_targets = [e["target"] for e in errors if e["retryable"]]
+            if len(errors) == 1:
+                next_action = errors[0]["next_action"]
+            else:
+                next_action = "Billing risk remains. Follow each errors[].next_action."
+                if retry_targets:
+                    next_action += (
+                        f" Retry only {', '.join(retry_targets)} using "
+                        "'amd-gpu-lease destroy <target> "
+                        f"--provider {self.provider_name} --json' for each target."
+                    )
+                next_action += (
+                    f" Verify with 'amd-gpu-lease status --provider "
+                    f"{self.provider_name} --json'."
+                )
+            reap_guidance = FailureGuidance(
+                error_code=(
+                    errors[0]["error_code"]
+                    if len(errors) == 1
+                    else "REAP_PARTIAL_FAILURE"
+                ),
+                retryable=len(retry_targets) == len(errors),
+                safe_to_provision=False,
+                next_action=next_action,
+            )
+            payload.update(reap_guidance.to_dict())
+        return payload
 
     @contextmanager
     def lease(self, provision: ProvisionSpec) -> Generator[LeaseRecord]:
@@ -1884,6 +2341,57 @@ class LeaseManager:
                 if isinstance(destroyed, LeaseRecord):
                     record = destroyed
 
+        failure: FailureGuidance | None = None
+        if not job_ok:
+            if kept:
+                failure = FailureGuidance(
+                    error_code="JOB_FAILED_KEPT_FOR_DEBUG",
+                    retryable=False,
+                    safe_to_provision=False,
+                    next_action=(
+                        f"Debug lease {record.run_id} remains active until "
+                        f"{record.ttl_deadline}. Inspect via SSH and run "
+                        f"'amd-gpu-lease destroy {record.run_id} --provider "
+                        f"{self.provider_name} --json' when finished."
+                    ),
+                )
+            elif record.state != LeaseState.DESTROYED:
+                failure = FailureGuidance(
+                    error_code="DESTROY_UNCONFIRMED",
+                    retryable=True,
+                    safe_to_provision=False,
+                    next_action=(
+                        f"Teardown is unconfirmed for {record.run_id}. Run "
+                        f"'amd-gpu-lease destroy {record.run_id} --provider "
+                        f"{self.provider_name} --json' and check 'amd-gpu-lease "
+                        f"status --provider {self.provider_name} --json'."
+                    ),
+                )
+            else:
+                if interrupted:
+                    code, retryable = "INTERRUPTED", False
+                elif remote_res is not None and remote_res.timed_out:
+                    code, retryable = "REMOTE_TIMEOUT", True
+                elif remote_res is not None and remote_res.returncode != 0:
+                    code, retryable = "REMOTE_COMMAND_FAILED", False
+                elif verify_rc is not None and verify_rc != 0:
+                    code, retryable = "LOCAL_VERIFY_FAILED", False
+                elif audit is not None and audit.status != ArtifactAuditStatus.COMPLETE:
+                    code, retryable = "ARTIFACT_INCOMPLETE", False
+                else:
+                    code, retryable = "JOB_FAILED", False
+                failure = FailureGuidance(
+                    error_code=code,
+                    retryable=retryable,
+                    safe_to_provision=True,
+                    next_action=(
+                        f"Lease {record.run_id} was destroyed (confirmed 404). "
+                        "Inspect remote output and salvaged artifacts, fix the "
+                        "workload, and re-preview with '--dry-run' before "
+                        "starting another paid run."
+                    ),
+                )
+
         return RunOutcome(
             ok=job_ok,
             lease=record,
@@ -1898,4 +2406,5 @@ class LeaseManager:
             verify_stderr=verify_err,
             kept_for_debug=kept,
             error=err_msg,
+            failure=failure,
         )

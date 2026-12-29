@@ -82,4 +82,7 @@ printf 'destroy exit %s, status exit %s\n' "$destroy_rc" "$status_rc"
 ```
 
 Check `state` and `artifact_audit` in `destroy.json` and confirm the target
-is absent from status. Use [recovery](./recovery_and_cleanup.md) on uncertainty.
+is absent from status (or run
+`amd-gpu-lease status --provider "$PROVIDER" --run-id "$RUN_ID" --compact --json`
+after context loss to confirm `teardown_confirmed=true`). Use
+[recovery](./recovery_and_cleanup.md) on uncertainty.

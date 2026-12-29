@@ -2,7 +2,7 @@
 
 Install the same project revision into the Python environment using
 `uv pip install -e .` from a checkout. See [provider differences](./provider_specifics.md)
-for image selection and [vLLM / ROCm](./vllm_rocm_workflows.md) for the verified
+for image selection and [ROCm workflows](./rocm_workflows.md) for the verified
 DevCloud container layout.
 
 ## Read-only preview

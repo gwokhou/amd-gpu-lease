@@ -31,7 +31,12 @@ from amd_gpu_lease.models import (
     normalize_gpu_model,
 )
 from amd_gpu_lease.providers import get_provider_capability
-from amd_gpu_lease.providers._catalog import catalog_id, catalog_items
+from amd_gpu_lease.providers._catalog import (
+    catalog_id,
+    catalog_items,
+    instance_items,
+    parse_instances,
+)
 
 _HOURS_PER_MONTH = 730.0
 
@@ -94,6 +99,8 @@ class VultrProvider:
             _, body = self._http.request_json("GET", req_path, retry_transient=True)
             if item_key == "plans_metal":
                 items.extend(catalog_items(body, item_key))
+            elif item_key == "bare_metals":
+                items.extend(instance_items(body, item_key))
             elif isinstance(body, dict):
                 raw = body.get(item_key)
                 if isinstance(raw, list):
@@ -109,6 +116,9 @@ class VultrProvider:
         raise ProviderAPIError(
             None, f"Vultr pagination exceeded max_pages={max_pages} for {path}"
         )
+
+    def lease_scope(self, run_id: str) -> str:
+        return self._http.lease_scope(self.provider_name, run_id)
 
     def get_account(self) -> AccountInfo:
         _, body = self._http.request_json("GET", "/account", retry_transient=True)
@@ -253,7 +263,7 @@ class VultrProvider:
         if tag_name:
             path += f"&tag={urllib.parse.quote(tag_name)}"
         raw = self._get_cursor_paginated(path, "bare_metals")
-        return [self._parse_bare_metal(item) for item in raw if item.get("id")]
+        return parse_instances(raw, self._parse_bare_metal)
 
     def get_instance(self, instance_id: int | str) -> InstanceInfo:
         encoded = urllib.parse.quote(str(instance_id), safe="")

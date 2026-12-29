@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,8 @@ from tests.fakes import FakeDevCloudTransport
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "amd-gpu-lease"
 RECIPE = ROOT / "examples" / "vllm_pr_test.sh"
+ROCM_SMOKE_RECIPE = ROOT / "examples" / "rocm_smoke_test.sh"
+HIP_KERNEL_RECIPE = ROOT / "examples" / "hip_kernel_test.sh"
 
 
 def test_vllm_recipe_preview_pins_offer(
@@ -54,6 +57,87 @@ def test_vllm_recipe_preview_pins_offer(
     assert all(m == "GET" for m, _, _ in local_cloud.requests_log)
 
 
+@pytest.mark.parametrize(
+    ("recipe", "expected_project", "expected_artifacts"),
+    [
+        (ROCM_SMOKE_RECIPE, "rocm-smoke", ["summary.json"]),
+        (HIP_KERNEL_RECIPE, "hip-kernel-test", ["summary.json", "hip_build.log"]),
+    ],
+)
+def test_generic_rocm_and_hip_recipes_preview_without_vllm(
+    recipe: Path,
+    expected_project: str,
+    expected_artifacts: list[str],
+    tmp_path: Path,
+    local_cloud: FakeDevCloudTransport,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}:{os.environ['PATH']}")
+    monkeypatch.setenv("PROVIDER", "devcloud")
+    monkeypatch.setenv("REGION", "atl1")
+    monkeypatch.setenv("TTL_MINUTES", "15")
+    proc = subprocess.run(
+        ["bash", str(recipe), "--dry-run"],
+        cwd=tmp_path,
+        timeout=10,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    plan = json.loads(proc.stdout)
+    assert plan["dry_run"] and plan["watchdog_enabled"]
+    assert plan["project"] == expected_project
+    assert plan["image"] == local_cloud.images[0]["slug"]
+    assert plan["in_container"] == "rocm" and plan["ttl_minutes"] == 15
+    assert [a["local_relpath"] for a in plan["expected_artifacts"]] == (
+        expected_artifacts
+    )
+    assert "vllm" not in recipe.read_text(encoding="utf-8").lower()
+    assert all(m == "GET" for m, _, _ in local_cloud.requests_log)
+
+
+def test_hip_example_rejects_nan_device_output(tmp_path: Path) -> None:
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("Host C++ compiler required for the HIP example regression")
+
+    # Capture the actual generated workload without contacting a provider.
+    runner = subprocess.check_output(
+        [
+            "bash",
+            "-c",
+            """
+            amd-gpu-lease() {
+                while [[ $# -gt 0 && "$1" != --script ]]; do shift; done
+                cat "$2"
+            }
+            source "$0" --dry-run
+            """,
+            str(HIP_KERNEL_RECIPE),
+        ],
+        cwd=tmp_path,
+        text=True,
+        timeout=10,
+    )
+    source = runner.split("<<'CPP'\n", 1)[1].split("\nCPP\n", 1)[0]
+    binary = tmp_path / "saxpy"
+    subprocess.run(
+        [compiler, "-I", ROOT / "tests/fixtures", "-x", "c++", "-", "-o", binary],
+        input=source,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    result = tmp_path / "result.json"
+    env = os.environ.copy()
+    env.pop("INJECT_NAN", None)
+    subprocess.run([binary, result], env=env, check=True, timeout=10)
+    assert json.loads(result.read_text())["passed"] is True
+    env["INJECT_NAN"] = "1"
+    failed = subprocess.run([binary, tmp_path / "nan.json"], env=env, timeout=10)
+    assert failed.returncode == 1
+
+
 def test_skill_links_and_shell_examples() -> None:
     entry = (SKILL / "SKILL.md").read_text()
     refs = {
@@ -63,9 +147,11 @@ def test_skill_links_and_shell_examples() -> None:
         "recovery_and_cleanup.md",
         "provider_specifics.md",
         "python_sdk_and_env.md",
-        "vllm_rocm_workflows.md",
+        "rocm_workflows.md",
+        "vllm_workflows.md",
     }
     assert refs <= set(re.findall(r"\]\(\./references/([\w.]+)\)", entry))
+    assert not (SKILL / "references" / "vllm_rocm_workflows.md").exists()
     for path in SKILL.rglob("*.md"):
         doc = path.read_text()
         for target in re.findall(r"\]\((\.[^)]+)\)", doc):

@@ -9,7 +9,7 @@ from importlib.metadata import PackageNotFoundError, version
 try:
     __version__ = version("amd-gpu-lease")
 except PackageNotFoundError:
-    __version__ = "0.3.0"
+    __version__ = "0.4.0"
 
 from amd_gpu_lease.artifacts import parse_expect_spec
 from amd_gpu_lease.catalog_service import (
@@ -52,17 +52,23 @@ from amd_gpu_lease.models import (
     ConnectivityReport,
     ConnectivityVerdict,
     ExpectedArtifact,
+    FailureGuidance,
     GPUOffer,
     GPUSize,
+    GuidedError,
     ImageInfo,
     InstanceInfo,
     LeaseRecord,
+    LeaseRuntimeError,
     LeaseState,
+    LeaseTimeoutError,
+    LeaseValueError,
     ProviderCapability,
     ReconcileReport,
     RegionInfo,
     RemoteRunResult,
     SSHKeyInfo,
+    TeardownStatus,
     default_remote_dir_for_user,
     infer_gpu_count,
     is_amd_gpu_text,
@@ -89,6 +95,7 @@ from amd_gpu_lease.state_machine import (
     ProvisionSpec,
     RunJobSpec,
     RunOutcome,
+    classify_failure,
 )
 from amd_gpu_lease.store import LeaseStore
 
@@ -112,8 +119,10 @@ __all__ = [
     "DEFAULT_SIZE",
     "DigitalOceanV2Provider",
     "ExpectedArtifact",
+    "FailureGuidance",
     "GPUOffer",
     "GPUSize",
+    "GuidedError",
     "HTTPTransport",
     "HotAisleProvider",
     "ImageInfo",
@@ -122,8 +131,11 @@ __all__ = [
     "LeaseConfig",
     "LeaseManager",
     "LeaseRecord",
+    "LeaseRuntimeError",
     "LeaseState",
     "LeaseStore",
+    "LeaseTimeoutError",
+    "LeaseValueError",
     "MANAGED_BY_TAG",
     "OfferQuery",
     "PROVIDER_CAPABILITIES",
@@ -142,10 +154,12 @@ __all__ = [
     "RunOutcome",
     "RunPodProvider",
     "SSHKeyInfo",
+    "TeardownStatus",
     "UNSET",
     "UrllibTransport",
     "VultrProvider",
     "build_provider_client",
+    "classify_failure",
     "default_remote_dir_for_user",
     "get_provider_capability",
     "infer_gpu_count",

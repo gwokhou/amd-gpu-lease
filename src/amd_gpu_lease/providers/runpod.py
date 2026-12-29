@@ -31,7 +31,12 @@ from amd_gpu_lease.models import (
     project_tag_matches,
 )
 from amd_gpu_lease.providers import get_provider_capability
-from amd_gpu_lease.providers._catalog import catalog_id, catalog_items
+from amd_gpu_lease.providers._catalog import (
+    catalog_id,
+    catalog_items,
+    instance_items,
+    parse_instances,
+)
 
 _STANDARD_GPU_COUNTS = (1, 2, 4, 8)
 _CURATED_ROCM_IMAGES: tuple[tuple[str, str], ...] = (
@@ -112,6 +117,9 @@ class RunPodProvider:
             "GET", "/catalog/gpus?product=POD", retry_transient=True
         )
         return catalog_items(body, "gpus", "data", allow_list=True)
+
+    def lease_scope(self, run_id: str) -> str:
+        return self._http.lease_scope(self.provider_name, run_id)
 
     def get_account(self) -> AccountInfo:
         # Validate token via lightweight catalog/pods call.
@@ -280,17 +288,11 @@ class RunPodProvider:
 
     def list_instances(self, *, tag_name: str | None = None) -> list[InstanceInfo]:
         _, body = self._http.request_json("GET", "/pods", retry_transient=True)
-        raw_pods: list[dict[str, Any]] = []
-        if isinstance(body, list):
-            raw_pods = [x for x in body if isinstance(x, dict)]
-        elif isinstance(body, dict):
-            seq = body.get("pods") or body.get("data") or []
-            if isinstance(seq, list):
-                raw_pods = [x for x in seq if isinstance(x, dict)]
+        raw_pods = instance_items(body, "pods", "data", allow_list=True)
         instances = [
             inst
-            for item in raw_pods
-            if (inst := self._parse_pod(item)).status != "terminated"
+            for inst in parse_instances(raw_pods, self._parse_pod)
+            if inst.status != "terminated"
         ]
         if tag_name:
             proj_target = (

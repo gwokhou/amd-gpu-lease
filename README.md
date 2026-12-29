@@ -5,36 +5,37 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-0%20stdlib-brightgreen.svg)](pyproject.toml)
 
-Zero-dependency, fail-closed **multi-provider AMD GPU lease manager**, **real-time account-live catalog service**, CLI, Python SDK, and coding-agent skill (`SKILL.md`).
+Rent an AMD GPU (`MI300X`, `MI325X`, `MI350X`, `MI355X`), run a quick test or kernel build, grab your results, and make sure the machine is actually deleted when you're done.
 
-Turn finite AMD Instinct capacity (`MI300X`, `MI325X`, `MI350X`, `MI355X`) and **AMD Developer Cloud (`devcloud.amd.com`)** credits into safe, short **"query → rent → test → salvage → 404-destroy"** runs—pure Python 3.11+ stdlib, BYO-key with 0% markup, zero daemon, zero DB.
+`amd-gpu-lease` is a local CLI, Python library, and coding-agent skill for short on-demand **ROCm, HIP, PyTorch, AITER, vLLM, and SGLang** jobs. It uses your own cloud API keys directly (no proxy server, no database, no markup, and zero third-party Python dependencies).
 
-[Quick Start](#60-second-quick-start) · [Why `amd-gpu-lease`?](#why-amd-gpu-lease) · [Lifecycle](#fail-closed-lifecycle) · [vLLM / ROCm](#ephemeral-vllm--rocm-workflow) · [Credentials](#credentials--least-privilege-scopes) · [CLI & SDK](#cli-reference)
+[Quick Start](#quick-start) · [First GPU Run](#run-your-first-gpu-job) · [How Cleanup Works](#how-cleanup-works) · [Providers](#supported-providers) · [CLI Reference](#cli-reference) · [Python SDK](#python-sdk) · [Agent Skill](#coding-agent-skill)
 
-> [!IMPORTANT]
-> - **Verification scope:** Unofficial community tool (not affiliated with AMD or any listed cloud). Currently verified on **Linux** hosts and **`devcloud` (AMD Developer Cloud)** only; other POSIX hosts and the remaining 4 providers are spec-implemented—community verification reports are welcome ([CONTRIBUTING.md](CONTRIBUTING.md)).
-> - **Billing notice:** On AMD Developer Cloud and DigitalOcean, **Power Off retains full hourly billing** (DevCloud also applies a **5-minute minimum** per instance); on RunPod, stopped pods still charge storage. See [SECURITY.md](SECURITY.md) for the threat model.
+> [!NOTE]
+> - **Status:** Unofficial community tool. Tested on **Linux** with **AMD Developer Cloud (`devcloud`)**. The other four cloud adapters are written from their API specs and welcome community testing ([CONTRIBUTING.md](CONTRIBUTING.md)).
+> - **Billing gotcha:** On AMD Developer Cloud and DigitalOcean, **powering off a VM does not stop billing** — only deleting it does (DevCloud also has a 5-minute minimum charge). On RunPod, stopped pods still bill storage. See [SECURITY.md](SECURITY.md) for details.
 
-## 60-Second Quick Start
+## Quick Start
 
-**Prerequisites:** Python 3.11+ and OpenSSH (`ssh`/`scp`) on `PATH` (**verified on Linux only**; macOS / WSL2 untested; native Windows unsupported due to `fcntl` and POSIX shells). Local `~/.ssh/*.pub` keys (`id_ed25519`, `id_rsa`, etc.) are matched automatically against keys uploaded to your cloud portal.
+You need **Python 3.11+** and **`ssh`/`scp`** on `PATH` (Linux tested; macOS/WSL2 untested; native Windows unsupported). Your local `~/.ssh/*.pub` key is matched automatically against the public keys in your cloud account.
 
 ```bash
-# 1. Install CLI directly from GitHub (no clone needed; pipx / pip also work)
+# 1. Install the CLI (pipx / pip also work)
 uv tool install git+https://github.com/gwokhou/amd-gpu-lease
-# Optional: install coding-agent skill (Claude Code, Codex, Antigravity, OpenCode, Pi)
+
+# Optional: also install the skill for coding agents (Codex, Antigravity, OpenCode, Pi, Claude Code)
 npx skills add gwokhou/amd-gpu-lease -g
 
-# 2. Guided least-privilege token setup (prints Custom Scopes -> 0600 file -> checks read scopes)
+# 2. Save a least-privilege API token (prints required scopes, saves 0600 file, checks read access)
 amd-gpu-lease init --provider devcloud
 
-# 3. Inspect live 1x MI300X inventory, verify account/SSH, and preview max spend ($0.00)
+# 3. Check live 1x MI300X stock, verify SSH/account, and preview cost ($0.00)
 amd-gpu-lease offers --gpu MI300X --single-gpu
 amd-gpu-lease doctor --provider devcloud
 amd-gpu-lease up --dry-run --provider devcloud --project demo --ttl 20
 ```
 
-Example `amd-gpu-lease up --dry-run` output (append `--json` to any subcommand for scripts & coding agents):
+Preview output from `up --dry-run` (add `--json` to any command for scripts or agents):
 
 ```text
 DRY-RUN PREFLIGHT PASSED (no instance created; $0.00 billed)
@@ -48,23 +49,100 @@ DRY-RUN PREFLIGHT PASSED (no instance created; $0.00 billed)
   billing_note:    5-min minimum billing; Power Off retains hourly billing — billing stops only on DELETE confirmed by HTTP 404.
 ```
 
-## Why `amd-gpu-lease`?
+## Run Your First GPU Job
 
-| Tool Category | Examples | Control Plane | Best For |
-| :--- | :--- | :--- | :--- |
-| Public price trackers | `gpufinder.dev` | Read-only reference listings | Market price comparison |
-| Fleet orchestrators | `dstack`, `SkyPilot` | Persistent server / DB / fleet state | Long-lived clusters & multi-node training |
-| **`amd-gpu-lease`** | **This repo** | **Zero-dep local CLI + file lock + TTL watchdog** | **15-minute auditable MI300X PR checks, kernel tuning & coding agents (BYO-key, 0% markup)** |
+### 1. Basic PyTorch ROCm Check (Default Image)
 
-Key engineering guarantees:
+This runs a small matrix multiplication on the default DevCloud image (`amddeveloperclou-pytorch2100rocm7` — no extra image lookup needed), checks GPU output against CPU, downloads `summary.json`, verifies it locally, and confirms the VM returns HTTP `404` after deletion:
 
-- **Fail-closed `404` destruction:** Every `run` and `LeaseManager.lease(...)` handles `SIGINT`/`SIGTERM` and deletes instances until the provider confirms HTTP `404` / `TERMINATED`.
-- **Detached TTL watchdog.** CLI `up` and `run` and the SDK’s `load_manager()` start a separate worker by default. If it cannot initialize, the parent attempts immediate rollback. Keep the host online until teardown is confirmed. A killed PID namespace, network outage or expired credentials can prevent cleanup.
-- **Pre-destroy artifact salvage & SHA256 audit:** Declare `--expect` outputs; even on script failure, timeout, or watchdog expiry, surviving files are harvested individually and recorded in `artifact_audit` (`complete` | `partial` | `verify_failed` | `none_salvaged`).
-- **Real-time account-live catalog (`offers` + `serve-catalog`):** Concurrently queries your configured providers in real time, normalizes `MI300X`/`MI325X`/`MI350X`/`MI355X` + single/multi-GPU topology + hourly pricing, and serves a zero-dep loopback HTTP JSON API (`GET /v1/offers`).
-- **Zero runtime dependencies + bundled Agent Skill:** Pure Python 3.11+ stdlib + system `ssh`/`scp` (`ForwardAgent=no`), plus a ready-to-install skill at [`skills/amd-gpu-lease/`](skills/amd-gpu-lease/SKILL.md).
+```bash
+cat > check_gpu.sh <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p /root/lease_job/out
+python3 - <<'PY'
+import json, torch
+assert torch.cuda.is_available()
+torch.manual_seed(0)
+a, b = torch.randn(512, 512), torch.randn(512, 512)
+err = float(((a.cuda() @ b.cuda()).cpu() - (a @ b)).abs().max().item())
+assert err < 1e-3, f"max_abs_err={err}"
+with open("/root/lease_job/out/summary.json", "w") as f:
+    json.dump({
+        "gpu": torch.cuda.get_device_name(0),
+        "torch": torch.__version__,
+        "hip": torch.version.hip,
+        "max_abs_err": round(err, 8),
+        "passed": True,
+    }, f, indent=2)
+PY
+EOF
 
-## Fail-Closed Lifecycle
+# Preview first ($0.00); drop --dry-run when you're ready to run it
+amd-gpu-lease run \
+  --provider devcloud \
+  --project rocm-smoke \
+  --task "verify PyTorch ROCm GPU computation" \
+  --in-container rocm \
+  --script ./check_gpu.sh \
+  --artifact-dir ./data/rocm_smoke \
+  --expect /root/lease_job/out/summary.json \
+  --verify 'python3 -c "import json, sys; assert json.load(open(sys.argv[1]))[sys.argv[2]]" ./data/rocm_smoke/summary.json passed' \
+  --ttl 15 \
+  --dry-run
+```
+
+When run without `--dry-run`, output looks like:
+
+```text
+RUN OK (devcloud: gpu-mi300x1-192gb-devcloud)
+  run_id:       20261229T090000Z-a1b2c3
+  lease_state:  destroyed
+  remote:       rc=0 duration=14.2s
+  artifacts:    complete — COMPLETE: 1/1 expected artifact(s) harvested and SHA256-verified.
+  pulled_to:    ./data/rocm_smoke
+  verify_rc:    0
+```
+
+We also ship ready-to-run scripts in `examples/` (all support `--dry-run`, `SIZE`, `REGION`, `IMAGE`, and `TTL_MINUTES`):
+
+- [`examples/rocm_smoke_test.sh`](examples/rocm_smoke_test.sh) — packaged version of the PyTorch check above with an `EXIT` trap so `summary.json` is still written on failure.
+- [`examples/hip_kernel_test.sh`](examples/hip_kernel_test.sh) — compiles and verifies a standalone HIP C++ SAXPY kernel with `hipcc` (no PyTorch or inference framework needed).
+
+See [ROCm workflows](skills/amd-gpu-lease/references/rocm_workflows.md) for profiling (`rocprofv3`), HIP/AITER builds, and 8-GPU collective tests.
+
+### 2. Advanced Recipe: Testing a vLLM PR
+
+[`examples/vllm_pr_test.sh`](examples/vllm_pr_test.sh) clones a vLLM PR onto an MI300X, reuses the container's pre-built `.so` extensions for fast Python PR checks, runs a targeted `pytest`, saves `summary.json` and `pytest.log` even if tests fail, and deletes the VM. Pick an image with `vllm` installed from `amd-gpu-lease catalog` (the default PyTorch image does not include `vllm`):
+
+```bash
+amd-gpu-lease catalog --provider devcloud
+VLLM_IMAGE=<vllm-image-slug> \
+  ./examples/vllm_pr_test.sh --dry-run 12345 tests/kernels/core/test_rmsnorm.py
+```
+
+Remove `--dry-run` to run the paid check. For C++/HIP changes, rebuild the affected extensions instead of copying `.so` files. See [vLLM workflows](skills/amd-gpu-lease/references/vllm_workflows.md).
+
+<details>
+<summary><strong>Notes on <code>--in-container rocm</code>, <code>--upload</code>, and <code>--expect</code></strong></summary>
+
+- **Why `--in-container rocm`?** DevCloud's prebuilt PyTorch/vLLM VM images put ROCm and Python inside a running Docker container named `rocm`, not on the host OS. Passing `--in-container rocm` copies `--remote-dir` into the container before your command runs and copies it back out afterward. Skip `--in-container` on plain Ubuntu VMs or native container pods (`--provider runpod`).
+- **Where to write output files:** Write `--expect` outputs inside `--remote-dir` (default `/root/lease_job`, or `/home/hotaisle/lease_job` on Hot Aisle) so `--in-container` syncs them back before teardown.
+- **`--upload` does not auto-extract:** If you upload a `.tar.gz`, extract it in your script (`tar -xzf ...`).
+
+</details>
+
+## How Cleanup Works
+
+If you only need a GPU for 15 minutes — say, to test a PR, profile a kernel, or let a coding agent iterate — heavy cluster tools (`SkyPilot`, `dstack`) are overkill, while clicking around cloud consoles makes it way too easy to forget a running VM.
+
+Here is what `amd-gpu-lease` does to keep short runs safe:
+
+- **Waits for a real `404` on delete:** `run` catches `Ctrl+C` / `SIGTERM`, deletes the VM, and polls until the cloud confirms it no longer exists.
+- **Runs a detached TTL timer by default:** Both the CLI (`up` / `run`) and `load_manager()` spawn a background watchdog process. If your terminal closes or your script crashes, it still tears down the VM when the TTL expires. If the watchdog fails to start, provisioning rolls back immediately. *(Your local machine, network, and token still need to stay reachable for the watchdog to run — don't run `up` inside a short-lived container/PID namespace that gets killed on exit.)*
+- **Salvages files before deleting:** Even if your script fails, times out, or hits TTL, any `--expect` files that were written are copied back and SHA256-checked before the VM is destroyed.
+- **One active lease at a time by default:** A local file lock plus live cloud check stops accidental double-spawns across projects (override explicitly with `--allow-multiple`).
+- **Clear failure & resume JSON for scripts and agents:** Errors return `error_code`, `retryable`, `safe_to_provision`, and `next_action`. If a coding agent loses context mid-session, `status --compact --json` returns a short summary with lease ID, remaining TTL, artifact progress, and whether teardown is confirmed.
 
 ```mermaid
 flowchart TD
@@ -80,149 +158,90 @@ flowchart TD
 
 ## Supported Providers
 
-| Provider (`--provider`) | AMD GPU Families | Single / Multi-GPU | Provision Mode | Status | Auth Env Var(s) |
+| Provider (`--provider`) | AMD GPUs | Topology | Mode | Status | Auth Env Var(s) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`devcloud`** *(default)* | `MI300X`, `MI325X`, `MI355X` | `1x` / `8x` | VM (`rocm` container) | **Verified on live MI300X** | `AMD_DEVCLOUD_TOKEN` |
-| **`digitalocean`** | `MI300X`, `MI325X`, `MI350X`, `MI355X` | `1x` / `8x` | VM (same `/v2/droplets` API) | Spec-implemented *(community testing welcome)* | `DIGITALOCEAN_TOKEN` / `DO_API_TOKEN` |
-| **`hotaisle`** | `MI300X`, `MI355X` | `1x` / `2x` / `4x` / `8x` | VM (`ssh_user=hotaisle`) | Spec-implemented *(community testing welcome)* | `HOTAISLE_API_KEY` (+ `HOTAISLE_TEAM`) |
-| **`runpod`** | `MI300X` | `1x` / multi | Container Pod (NAT SSH) | Spec-implemented *(community testing welcome)* | `RUNPOD_API_KEY` |
-| **`vultr`** | `MI300X`, `MI325X`, `MI355X` | `8x` | Bare Metal | Spec-implemented *(community testing welcome)* | `VULTR_API_KEY` |
+| **`devcloud`** *(default)* | `MI300X`, `MI325X`, `MI355X` | `1x` / `8x` | VM (`rocm` container) | **Live-verified (MI300X)** | `AMD_DEVCLOUD_TOKEN` |
+| **`digitalocean`** | `MI300X`, `MI325X`, `MI350X`, `MI355X` | `1x` / `8x` | VM | Spec-implemented | `DIGITALOCEAN_TOKEN` / `DO_API_TOKEN` |
+| **`hotaisle`** | `MI300X`, `MI355X` | `1x` / `2x` / `4x` / `8x` | VM (`hotaisle` user) | Spec-implemented | `HOTAISLE_API_KEY` (+ `HOTAISLE_TEAM`) |
+| **`runpod`** | `MI300X` | `1x` / multi | Container Pod (NAT SSH) | Spec-implemented | `RUNPOD_API_KEY` |
+| **`vultr`** | `MI300X`, `MI325X`, `MI355X` | `8x` | Bare Metal | Spec-implemented | `VULTR_API_KEY` |
 
-## Ephemeral vLLM / ROCm Workflow
+The core state machine and catalog code are hardware-agnostic (`offers --all-gpus` also shows non-AMD SKUs on multi-vendor clouds).
 
-### Turn-Key vLLM PR Verification Recipe
-
-Use [`examples/vllm_pr_test.sh`](examples/vllm_pr_test.sh) to fetch any vLLM PR onto an ephemeral MI300X instance, reuse pre-built C++/HIP extensions for fast Python PR checks, run a targeted `pytest` file inside `rocm`, pull back `summary.json` + `pytest.log` (even on test failure via `trap`), and confirm `404` teardown automatically *(pick an image with `vllm` pre-installed from `amd-gpu-lease catalog`; the default PyTorch image does not bundle `vllm`)*:
+## Finding Live Stock & Checking for Leaks
 
 ```bash
-# Download the recipe script (or run ./examples/vllm_pr_test.sh from a local clone)
-curl -fsSLO https://raw.githubusercontent.com/gwokhou/amd-gpu-lease/main/examples/vllm_pr_test.sh
-chmod +x vllm_pr_test.sh
-
-# Preview the exact PR job without creating a VM. Set SIZE and REGION to pin an offer.
-amd-gpu-lease catalog --provider devcloud
-VLLM_IMAGE=<vllm-image-slug-from-catalog> \
-  ./vllm_pr_test.sh --dry-run 12345 tests/kernels/core/test_rmsnorm.py
-```
-
-Review the estimate and remove `--dry-run` only to start the paid job. The recipe reserves four minutes for artifact recovery. Use `TTL_MINUTES` above four (default 30). Rebuild native extensions for C++ or HIP changes. See the [vLLM and ROCm guide](skills/amd-gpu-lease/references/vllm_rocm_workflows.md).
-
-### Direct Closed-Loop `run` Example
-
-```bash
-amd-gpu-lease run \
-  --provider devcloud \
-  --project vllm-rocm-check \
-  --task "verify mi300x vllm environment" \
-  --image <vllm-image-slug-from-catalog> \
-  --in-container rocm \
-  --command 'mkdir -p /root/lease_job/out && python3 -c "import json, torch, vllm; open(\"/root/lease_job/out/env.json\",\"w\").write(json.dumps({\"gpu\": torch.cuda.get_device_name(0), \"torch\": torch.__version__, \"vllm\": vllm.__version__}, indent=2))"' \
-  --artifact-dir ./data/vllm_check \
-  --expect /root/lease_job/out/env.json \
-  --verify "test -s ./data/vllm_check/env.json" \
-  --ttl 25
-```
-
-Example output (pass `--json` for full structured `artifact_audit` and SHA256 digests):
-
-```text
-RUN OK (devcloud: gpu-mi300x1-192gb-devcloud)
-  run_id:       20261229T090000Z-a1b2c3
-  lease_state:  destroyed
-  remote:       rc=0 duration=14.2s
-  artifacts:    complete — COMPLETE: 1/1 expected artifact(s) harvested and SHA256-verified.
-  pulled_to:    ./data/vllm_check
-  verify_rc:    0
-```
-
-<details>
-<summary><strong>How <code>--in-container rocm</code>, <code>--upload</code>, and <code>--expect</code> work (+ JSON schema)</strong></summary>
-
-- **Why `--in-container rocm`?** AMD Developer Cloud's pre-baked PyTorch/vLLM VM images install PyTorch, ROCm, and vLLM inside a pre-started Docker container named `rocm` (not directly on the host OS). Passing `--in-container rocm` syncs `--remote-dir` into the container before running and back out afterward. **Omit `--in-container`** on plain Ubuntu images, container-native RunPod (`--provider runpod`, pass `--image rocm/vllm:latest` directly), or non-Docker hosts.
-- **Writable `--remote-dir` & `--expect` paths:** `--remote-dir` defaults to `/root/lease_job` for `root` providers (`devcloud`, `digitalocean`, `runpod`, `vultr`) and `/home/hotaisle/lease_job` for `hotaisle`. When using `--in-container`, write all `--expect` outputs inside `--remote-dir` (e.g., `/root/lease_job/out/...`), because only `--remote-dir` is synced out of the container before teardown.
-- **`--upload` copies as-is:** Uploading a `.tar.gz` or directory copies it into `--remote-dir` without auto-extracting; extract archives explicitly in your script (`tar -xzf ...`).
-
-Example abbreviated `--json` outcome:
-
-```json
-{
-  "ok": true,
-  "artifact_status": "complete",
-  "lease": {
-    "provider": "devcloud",
-    "state": "destroyed",
-    "size": "gpu-mi300x1-192gb-devcloud",
-    "ttl_minutes": 25
-  },
-  "artifact_audit": {
-    "status": "complete",
-    "disclosure": "COMPLETE: 1/1 expected artifact(s) harvested and SHA256-verified."
-  }
-}
-```
-
-</details>
-
-## Real-Time Multi-Provider Discovery (`offers` & `serve-catalog`)
-
-```bash
-# Check configured providers and token provenance (zero billing)
+# See which providers have tokens configured ($0.00)
 amd-gpu-lease providers
 
-# Cheapest live 1x MI300X across all configured providers (zero billing)
+# Find the cheapest live 1x MI300X across configured providers ($0.00)
 amd-gpu-lease offers --gpu MI300X --single-gpu
 
-# Multi-GPU AMD Instinct nodes sorted by $/GPU-hr
+# Compare multi-GPU nodes by price per GPU
 amd-gpu-lease offers --multi-gpu --sort price_per_gpu
 
-# Filter to specific providers and model (add --json for scripts/agents)
-amd-gpu-lease offers --provider digitalocean,vultr --gpu MI325X --json
-
-# Optional zero-dependency local HTTP JSON server (loopback only, 60s TTL cache)
-amd-gpu-lease serve-catalog --host 127.0.0.1 --port 8765 --cache-ttl 60
-# GET /health
-# GET /v1/providers
-# GET /v1/offers?gpu=MI300X&topology=single&sort=price_hourly&available=true&amd_only=true&refresh=false
+# Optional local HTTP JSON mirror (loopback only, 60s cache)
+amd-gpu-lease serve-catalog --host 127.0.0.1 --port 8765
+# GET /health | /v1/providers | /v1/offers?gpu=MI300X&topology=single&refresh=true
 ```
 
-Use `offers --strict --refresh --json` for automated decisions. A partial or empty result keeps the normal JSON payload but exits 1 in strict mode. Without `--strict` the command still exits 0 on a completed search with partial or empty results.
+For scripts and agents, pass `offers --strict --refresh --json`: it still prints partial results if one provider fails, but exits `1` whenever `query_complete` is `false` or no offers match (`ok: false`).
 
-- `query_complete` requires a valid catalog from every explicitly named provider, or every configured provider when no filter is given, with at least one responding provider. An empty list is valid. A malformed page, even with HTTP 200, marks that provider as `error` and leaves other providers' offers available.
-- `ok` additionally requires at least one match. Check `provider_status` for missing credentials and API failures. Check the price, regions and actual image before choosing a SKU. Offers with no regions are excluded from available inventory.
-- `doctor.ok` covers account and SSH readiness. `defaults_ready` covers the default region, size and image. Use a dry-run with the selected overrides. The estimate uses the greater of TTL and modeled minimum billing time. An unknown price gives a null estimate. Actual charges can exceed the estimate.
-
-## Credentials & Least-Privilege Scopes
-
-Use `init` to print minimal scopes, save credentials to a `0600` file, and run read-only scope checks immediately (zero billing):
+### Checking and Cleaning Up Stuck Instances
 
 ```bash
-amd-gpu-lease init --provider devcloud --print-scopes
-amd-gpu-lease init --provider devcloud
+# Compact resume view (great after terminal disconnects or agent context loss)
+amd-gpu-lease status --provider devcloud --compact --json
+
+# Always preview reap targets before deleting anything
+amd-gpu-lease reap --provider devcloud --project demo --dry-run --json
+
+# Prefer targeted deletion for a specific lease
+amd-gpu-lease destroy <RUN_ID> --provider devcloud --json
 ```
 
-### Minimal Token Scopes (AMD Developer Cloud & DigitalOcean)
+> [!WARNING]
+> `reap --dry-run` is read-only, while bare `reap` deletes expired, failed, or orphaned managed instances in scope. Always inspect targets first, and see [recovery and cleanup](skills/amd-gpu-lease/references/recovery_and_cleanup.md) if a delete ever fails to confirm `404`.
 
-Personal Access Tokens must be created manually in the web console (`Account -> API -> Generate New Token -> Custom Scopes`). **Do not select Full Access**—only select these minimal scopes:
+If a create times out, **do not repeat it**. A missing list entry can be temporary.
+Check the run ID in the original provider account. If the instance appears, use
+normal targeted `destroy`. Only after independently verifying that no instance
+was created, release the reservation with
+`amd-gpu-lease destroy <RUN_ID> --provider <PROVIDER> --confirm-absent`
+or `manager.destroy(run_id, confirm_absent=True)`. This never deletes an instance.
 
-| Scope | Used For | Required? |
+Active leases store a per-run HMAC of the credential scope (provider, API
+endpoint and effective Hot Aisle team). The token stays out of the lease.
+After token rotation or for older leases without this binding, cleanup requires
+one visible match for the run ID and the saved instance ID, if known.
+An empty list or a 404 cannot establish ownership. If you see
+`LEASE_SCOPE_UNVERIFIED`, the reservation stays active. Restore the original
+account settings and check the provider console before retrying cleanup.
+
+## Credentials & Configuration
+
+Run `amd-gpu-lease init --provider devcloud` to walk through token setup. It prints the minimal scopes to select, writes `~/.config/amd-gpu-lease/credentials.env` with `0600` permissions, and tests read access without creating anything.
+
+For **AMD Developer Cloud** and **DigitalOcean** (`Account -> API -> Generate New Token -> Custom Scopes`), avoid Full Access and select only:
+
+| Scope | Why it's needed | Required? |
 | :--- | :--- | :--- |
-| `droplet:create` | Provision GPU instance *(auto-selects `droplet:read`, `regions:read`, `sizes:read`, `image:read`)* | Required |
-| `droplet:delete` | Confirmed HTTP `404` teardown | Required |
-| `account:read` | `doctor` quota & account status check | Required |
-| `ssh_key:read` | Match local `~/.ssh/*.pub` fingerprint | Required |
-| `tag:create`, `tag:read` | Scope `managed-by:amd-gpu-lease` / `project:` / `run:` tags so `reap` never touches unmanaged VMs | Required |
-| `billing:read` | Display balance in `doctor` *(skipped gracefully on HTTP 403)* | Optional |
+| `droplet:create` | Create VMs *(automatically includes read scopes for droplets, regions, sizes, images)* | Yes |
+| `droplet:delete` | Delete VMs and confirm `404` | Yes |
+| `account:read` | Quota and account status in `doctor` | Yes |
+| `ssh_key:read` | Match your local `~/.ssh/*.pub` key | Yes |
+| `tag:create`, `tag:read` | Tag managed VMs so `reap` never touches your other instances | Yes |
+| `billing:read` | Show account balance in `doctor` *(skipped cleanly if omitted)* | No |
 
 <details>
-<summary><strong>Manual <code>credentials.env</code>, <code>config.json</code> schema, <code>alt_ssh_port=2222</code>, and Proxy settings</strong></summary>
+<summary><strong>Manual <code>credentials.env</code>, <code>config.json</code>, fallback SSH port 2222, and proxy env vars</strong></summary>
 
-#### Manual `~/.config/amd-gpu-lease/credentials.env` (`0600`)
+**`~/.config/amd-gpu-lease/credentials.env` (`0600`):**
 
 ```bash
 mkdir -p ~/.config/amd-gpu-lease && chmod 700 ~/.config/amd-gpu-lease
 cat > ~/.config/amd-gpu-lease/credentials.env <<'EOF'
 AMD_DEVCLOUD_TOKEN="..."
-# Optional additional providers:
 # DIGITALOCEAN_TOKEN="..."
 # HOTAISLE_API_KEY="..."
 # HOTAISLE_TEAM="your-team-handle"
@@ -232,7 +251,7 @@ EOF
 chmod 600 ~/.config/amd-gpu-lease/credentials.env
 ```
 
-#### Non-Secret Defaults (`~/.config/amd-gpu-lease/config.json`)
+**`~/.config/amd-gpu-lease/config.json` (non-secret defaults):**
 
 ```json
 {
@@ -249,38 +268,33 @@ chmod 600 ~/.config/amd-gpu-lease/credentials.env
 }
 ```
 
-- **Cross-project lease state & lock:** `~/.local/state/amd-gpu-lease/` (`leases/`, `archive/`, `watchdog/`, `state.lock`).
-- **Shared concurrency limit.** `max_concurrent_instances` counts unarchived leases across all providers in the same state directory, plus managed instances on the target provider, counted once. Other providers are not queried during provisioning. Check each configured account for orphans. Reconcile stale or failed records before retrying. Use `--allow-multiple` only with explicit authorization.
-- **Alternate SSH port (`alt_ssh_port=2222`):** On cloud-init VM/bare-metal providers (`devcloud`, `digitalocean`, `vultr`), `amd-gpu-lease` injects a secret-free `user_data` script that opens an additional SSH listener on port `2222` (and allows `2222/tcp` in `ufw` if active) as a fallback for VPNs/corporate firewalls that silently break outbound port `22`. Disable anytime with `--alt-ssh-port 0` or `"alt_ssh_port": 0` in `config.json`.
-- **Proxy environment variables:** `AMD_GPU_LEASE_PROXY` / `HTTPS_PROXY` (`http://` or `https://` only for stdlib `urllib`; ambient `HTTPS_PROXY=socks5://...` is ignored safely) and `AMD_GPU_LEASE_SSH_PROXY` / `ALL_PROXY` (supports `socks5://` and `http://` CONNECT, including `user:pass@host:port`).
+- **State directory:** `~/.local/state/amd-gpu-lease/` (`leases/`, `archive/`, `watchdog/`, `state.lock`).
+- **Port 2222 fallback (`alt_ssh_port`):** On VM/bare-metal providers that support cloud-init, `amd-gpu-lease` opens a second SSH listener on port `2222` in case a VPN or corporate firewall silently blocks outbound port `22`. Turn it off anytime with `--alt-ssh-port 0` or `"alt_ssh_port": 0`.
+- **Proxies:** Set `AMD_GPU_LEASE_PROXY` / `HTTPS_PROXY` (`http://` or `https://` for API calls) and `AMD_GPU_LEASE_SSH_PROXY` / `ALL_PROXY` (`socks5://` or `http://` CONNECT for SSH).
 
 </details>
 
 ## CLI Reference
 
-Every subcommand supports `--json` (human-readable tables/summaries are shown by default):
+Every subcommand supports `--json`:
 
-| Subcommand | Purpose | Billing |
+| Command | What it does | Costs money? |
 | :--- | :--- | :--- |
-| `init` | Show least-privilege token scopes, write `0600` credentials, verify read scopes | None |
-| `providers` | List all 5 providers, GPU families, verification status, and token source | None |
-| `offers` | Query live AMD GPU availability & pricing across configured providers | None |
-| `serve-catalog` | Run zero-dependency internal HTTP JSON server (`/v1/providers`, `/v1/offers`) | None |
-| `doctor` | Verify token, endpoint, quota, default SKU, and SSH key for `--provider` | None |
-| `catalog` | List GPU sizes, regions, images (`--all-images`), and SSH keys for `--provider` | None |
-| `status` | Reconcile local leases against live instances for `--provider` | None |
-| `run` | One-shot closed-loop job (`--dry-run`, optional `--keep-on-failure` debug override): boot -> run -> harvest -> `404` destroy | Paid (auto-destroyed) |
-| `up` | Provision a short-lived interactive lease (`--dry-run`, `--in-container` supported) | Paid until `destroy` / TTL |
-| `destroy <id>` | Best-effort salvage expected artifacts, delete instance, confirm `404` | Stops billing |
-| `reap` | Clean up expired, failed, or orphaned leases (`--dry-run`, `--all-projects`) | Stops leaked billing |
-
-### Recovery
-
-Start with `status --provider devcloud --json` and `reap --provider devcloud --project demo --dry-run --json`, replacing the example provider and project. **Bare `reap` deletes managed instances** and can archive stale leases. Review the targets first. Use `destroy RUN_ID --provider PROVIDER` for a single authorized lease, then verify the instance is absent from `status`. See [recovery and cleanup](skills/amd-gpu-lease/references/recovery_and_cleanup.md).
+| `init` | Show minimal scopes, save `0600` token file, check read scopes | No |
+| `providers` | Show all 5 providers, GPU models, and whether a token is configured | No |
+| `offers` | Search live GPU availability and hourly prices across configured clouds | No |
+| `serve-catalog` | Serve live offers over a local loopback HTTP JSON API | No |
+| `doctor` | Check API auth, account status, default SKU/image, and SSH key match | No |
+| `catalog` | List GPU sizes, regions, ROCm/AI images (`--all-images`), and SSH keys | No |
+| `status` | Compare local lease records with live cloud VMs (`--compact`, `--run-id`) | No |
+| `run` | Boot VM -> run script/command -> download & verify outputs -> confirm `404` delete (`--dry-run`, `--keep-on-failure`) | Yes (auto-deleted) |
+| `up` | Start a short-lived interactive GPU lease (`--dry-run`, `--in-container`) | Yes (until `destroy` / TTL) |
+| `destroy <id>` | Salvage expected files, delete the VM, confirm `404` | Stops billing |
+| `reap` | Clean up expired, failed, or orphaned managed VMs (`--dry-run`, `--all-projects`) | Stops leaked billing |
 
 ## Python SDK
 
-This read-only example previews the configured DevCloud image and a priced single-GPU offer. Select an image that actually provides the required environment.
+Use `load_manager()` whenever you want the same config, credentials, and background TTL watchdog as the CLI:
 
 ```python
 from amd_gpu_lease import CatalogService, OfferQuery, ProvisionSpec, load_manager
@@ -291,49 +305,54 @@ result = CatalogService().query_offers(
     )
 )
 if not result.ok:
-    raise SystemExit(f"Check offers and provider status: {result.provider_status}")
+    raise SystemExit(f"Catalog check failed: {result.provider_status}")
+
 offer = next(
     (o for o in result.offers if o.price_hourly is not None and o.regions), None
 )
 if offer is None:
-    raise SystemExit("No priced offer with a usable region")
+    raise SystemExit("No priced offer available")
 
 manager = load_manager(offer.provider)
-spec = ProvisionSpec(
-    project="rocm-check", size=offer.size_slug, region=offer.regions[0], ttl_minutes=15
+plan = manager.plan_provision(
+    ProvisionSpec(
+        project="rocm-check",
+        size=offer.size_slug,
+        region=offer.regions[0],
+        ttl_minutes=15,
+    )
 )
-print(manager.plan_provision(spec))
+print(plan)
 ```
 
-Use [the SDK workflow](skills/amd-gpu-lease/references/python_sdk_and_env.md) to preview a job, check the budget and collect a required summary. `load_manager()` uses CLI configuration and enables the detached watchdog. The low-level `LeaseManager(cfg, client)` constructor preserves custom client behavior without a worker. An `on_provisioned` notification alone does not enable watchdog protection.
+Direct `LeaseManager(cfg, client)` construction is for custom/test setups and does not start a watchdog automatically. If you rotate tokens or change endpoints, call `load_manager()` again. See [the SDK guide](skills/amd-gpu-lease/references/python_sdk_and_env.md) for a full paid `run_ephemeral` pattern.
 
-Call `load_manager()` again after changing tokens, API endpoints or Hot Aisle teams. The worker checks these settings against the client that created the instance. A mismatch prevents startup and the original client attempts immediate rollback. Keep the original credentials valid until teardown is confirmed.
+## Coding-Agent Skill
 
-## Coding-Agent Skill (`SKILL.md`)
+This repo bundles a ready-to-use agent skill at [`skills/amd-gpu-lease/`](skills/amd-gpu-lease/) that teaches coding agents (**Codex**, **Antigravity**, **OpenCode**, **Pi**, **Claude Code**, etc.) to check live stock first, preview spend with `--dry-run`, avoid accidental multi-GPU or stale-lease surprises, and confirm teardown.
 
-Install the bundled skill at [`skills/amd-gpu-lease/`](skills/amd-gpu-lease/) into your coding agent (**Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Pi**, or any `SKILL.md`-compatible agent) for permission checks, live offer preflight, MI300X/ROCm jobs, multi-round SSH sessions and cleanup. Install the CLI separately from the same revision. The skill provides instructions for agents. It cannot enforce user consent inside an independent CLI process.
+Install **both** the CLI (`uv tool install ...`) and the skill from the same revision:
 
 ```bash
-# One-command install via the open Agent Skills CLI (auto-detects installed agents)
 npx skills add gwokhou/amd-gpu-lease -g
 ```
 
-Without Node.js, clone the repo and symlink into your agent's global skills directory:
+Or without Node.js, clone and symlink:
 
 ```bash
 git clone https://github.com/gwokhou/amd-gpu-lease.git
-ln -s "$(pwd)/amd-gpu-lease/skills/amd-gpu-lease" ~/.agents/skills/amd-gpu-lease      # Codex / Antigravity / OpenCode
-# Or agent-specific paths:
-#   Claude Code: ~/.claude/skills/amd-gpu-lease
+ln -s "$(pwd)/amd-gpu-lease/skills/amd-gpu-lease" ~/.agents/skills/amd-gpu-lease
+# Agent-specific paths:
 #   Codex:       ~/.codex/skills/amd-gpu-lease
 #   Antigravity: ~/.gemini/config/skills/amd-gpu-lease
 #   OpenCode:    ~/.config/opencode/skills/amd-gpu-lease
 #   Pi:          ~/.pi/agent/skills/amd-gpu-lease
+#   Claude Code: ~/.claude/skills/amd-gpu-lease
 ```
 
-## Extensibility & Development
+*(Note: the skill guides how an agent calls the CLI; it is instructions, not a hard permission boundary inside the CLI itself.)*
 
-Although built first to solve acute ROCm / AMD Instinct workflow gaps (`MI300X`/`MI325X`/`MI350X`/`MI355X`), the core state machine, detached TTL watchdog, SHA256 artifact audit, `CatalogService`, and `ProviderBackend` protocol are **hardware-agnostic** (`amd-gpu-lease offers --all-gpus` already surfaces non-AMD SKUs on multi-vendor clouds). See [CONTRIBUTING.md](CONTRIBUTING.md) to live-verify a provider adapter or add a new backend.
+## Development
 
 ```bash
 git clone https://github.com/gwokhou/amd-gpu-lease.git
@@ -343,8 +362,10 @@ uv run pytest -v
 uv run ruff check .
 uv run ruff format --check .
 uv run ty check
-bash -n examples/vllm_pr_test.sh
+for script in examples/*.sh; do bash -n "$script"; done
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) if you want to verify one of the other 4 cloud adapters on live hardware or add a new provider.
 
 ## License
 

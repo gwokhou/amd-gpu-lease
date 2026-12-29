@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from amd_gpu_lease.config import LeaseConfig, load_config, load_token
-from amd_gpu_lease.models import LeaseRecord
+from amd_gpu_lease.models import FailureGuidance, LeaseRecord, LeaseRuntimeError
 from amd_gpu_lease.providers import ProviderBackend, build_provider_client
 from amd_gpu_lease.providers.hotaisle import HotAisleProvider
 from amd_gpu_lease.state_machine import LeaseManager
@@ -97,6 +97,16 @@ def _launch_watchdog(cfg: LeaseConfig, record: LeaseRecord, tags: bytes) -> None
     with proc.stdout as pipe, selectors.DefaultSelector() as selector:
         selector.register(pipe, selectors.EVENT_READ)
         if not selector.select(timeout=10.0) or pipe.read(1) != b"1":
-            raise RuntimeError(
-                f"Watchdog failed to start for {record.run_id}; see {log_path}"
+            raise LeaseRuntimeError(
+                f"Watchdog failed to start for {record.run_id}; see {log_path}",
+                guidance=FailureGuidance(
+                    error_code="WATCHDOG_STARTUP_FAILED",
+                    retryable=True,
+                    safe_to_provision=False,
+                    next_action=(
+                        f"Inspect {log_path} and verify host/credentials before "
+                        f"checking 'amd-gpu-lease status --provider {record.provider} "
+                        "--json'."
+                    ),
+                ),
             )

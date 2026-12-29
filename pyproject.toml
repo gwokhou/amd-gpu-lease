@@ -4,28 +4,20 @@ build-backend = "hatchling.build"
 
 [project]
 name = "amd-gpu-lease"
-version = "0.3.0"
-description = "Fail-closed multi-provider AMD GPU lease state machine, real-time catalog service, CLI, and coding-agent skill"
+version = "0.4.0"
+description = "On-demand AMD GPU CLI, Python SDK, and coding-agent skill for short ROCm, HIP, PyTorch, AITER, vLLM, and SGLang runs with verified cleanup"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Guohao Zhang" }]
 requires-python = ">=3.11"
 keywords = [
-    "amd",
+    "amd-instinct",
     "rocm",
-    "mi300x",
-    "mi325x",
-    "mi355x",
-    "devcloud",
-    "digitalocean",
-    "hotaisle",
-    "runpod",
-    "vultr",
-    "vllm",
-    "gpu",
-    "lease",
-    "cli",
+    "hip",
+    "pytorch",
+    "gpu-cloud",
+    "coding-agent",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -50,6 +42,7 @@ amd-gpu-lease = "amd_gpu_lease.cli:main"
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.155.7",
     "pytest>=8.0",
     "ruff>=0.11.0",
     "ty>=0.0.1a1",

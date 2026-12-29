@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import re
 import time
@@ -11,7 +12,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from amd_gpu_lease.models import FailureGuidance
 
 _TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _DEFAULT_BACKOFF_S = (0.5, 1.5)
@@ -48,11 +52,14 @@ class ProviderAPIError(RuntimeError):
         status_code: int | None,
         message: str,
         response_body: str = "",
+        *,
+        guidance: FailureGuidance | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.message = message
         self.response_body = response_body
+        self.guidance = guidance
 
 
 class ProviderNotFoundError(ProviderAPIError):
@@ -212,6 +219,11 @@ class JSONRestClient:
         self._timeout_s = float(timeout_s)
         self._transport = transport or UrllibTransport(http_proxy=http_proxy)
         self._sleep = sleep_fn
+
+    def lease_scope(self, provider: str, run_id: str, team: str | None = None) -> str:
+        """Bind one reservation to the credentials and endpoint actually in use."""
+        scope = json.dumps(["lease", run_id, provider, self.base_url, team])
+        return hmac.digest(self._token.encode(), scope.encode(), "sha256").hex()
 
     def _resolve_same_origin_url(self, path_or_url: str) -> str:
         if path_or_url.startswith("/"):

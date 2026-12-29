@@ -25,7 +25,11 @@ from amd_gpu_lease.config import (
     upsert_credentials_env,
 )
 from amd_gpu_lease.http_client import ProviderAuthError, redact_diagnostics
-from amd_gpu_lease.models import DEFAULT_PROVIDER, sanitize_tag_segment
+from amd_gpu_lease.models import (
+    DEFAULT_PROVIDER,
+    FailureGuidance,
+    sanitize_tag_segment,
+)
 from amd_gpu_lease.providers import (
     PROVIDER_TOKEN_GUIDES,
     build_provider_client,
@@ -38,6 +42,7 @@ from amd_gpu_lease.state_machine import (
     LeaseManager,
     ProvisionSpec,
     RunJobSpec,
+    classify_failure,
 )
 from amd_gpu_lease.store import LeaseStore
 
@@ -268,6 +273,19 @@ def build_parser(*, prog: str = "amd-gpu-lease") -> argparse.ArgumentParser:
     p_stat.add_argument(
         "--project", default=None, help="Filter active leases to a single project tag"
     )
+    p_stat.add_argument(
+        "--run-id",
+        default=None,
+        help="Inspect a single active or archived lease run_id",
+    )
+    p_stat.add_argument(
+        "--compact",
+        action="store_true",
+        help=(
+            "Emit a compact resume summary "
+            "(identity, remaining TTL, artifacts, teardown)"
+        ),
+    )
     p_stat.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_up = sub.add_parser("up", help="Provision a GPU instance lease")
@@ -296,6 +314,12 @@ def build_parser(*, prog: str = "amd-gpu-lease") -> argparse.ArgumentParser:
     p_dest = sub.add_parser("destroy", help="Destroy instance and confirm HTTP 404")
     _add_provider_flag(p_dest)
     p_dest.add_argument("target", help="Lease run_id or provider instance ID")
+    p_dest.add_argument(
+        "--confirm-absent",
+        action="store_true",
+        help="Release an unconfirmed run only after verifying in the provider "
+        "console that no instance was created. Never deletes an instance.",
+    )
     p_dest.add_argument(
         "--salvage-dir",
         type=Path,
@@ -683,6 +707,53 @@ def _format_status_text(doc: dict[str, Any]) -> list[str]:
                 rows,
             )
         )
+    elif doc.get("archived_leases"):
+        for lease in doc["archived_leases"]:
+            lines.append(
+                f"archived: {lease['run_id']}  state={lease['state']}  "
+                f"project={lease['project']}  instance_id={lease['instance_id'] or '-'}"
+            )
+    elif doc.get("run_id_filter") is not None:
+        lines.append(f"Local lease {doc['run_id_filter']} not found in this scope.")
+    return lines
+
+
+def _format_status_compact_text(doc: dict[str, Any]) -> list[str]:
+    counts = doc.get("counts") or {}
+    lines = [
+        f"provider: {doc.get('provider')}  "
+        f"teardown={doc.get('teardown_status')} "
+        f"(confirmed={doc.get('teardown_confirmed')})  "
+        f"active={counts.get('active_leases', 0)}  "
+        f"expired={counts.get('expired', 0)}  "
+        f"orphans={counts.get('orphans', 0)}"
+    ]
+    leases = doc.get("leases") or []
+    if leases:
+        rows = [
+            [
+                str(x.get("run_id", "")),
+                str(x.get("state", "")),
+                (
+                    f"{x['remaining_ttl_seconds']}s"
+                    if x.get("remaining_ttl_seconds") is not None
+                    else "-"
+                ),
+                f"{x.get('artifact_status', '-')} "
+                f"({x.get('artifacts_present', 0)}/{x.get('artifacts_expected', 0)})",
+                str(x.get("teardown_status", "")),
+            ]
+            for x in leases
+        ]
+        lines.append("")
+        lines.extend(
+            _format_table(
+                ("RUN_ID", "STATE", "REM_TTL", "ARTIFACTS", "TEARDOWN"),
+                rows,
+            )
+        )
+    if doc.get("next_action"):
+        lines.append(f"next_action: {doc['next_action']}")
     return lines
 
 
@@ -758,13 +829,17 @@ def _format_up_text(lease: dict[str, Any]) -> list[str]:
         lines.append(
             f"  ssh:          ssh {key_part}-p {port} {user}@{lease['public_ip']}"
         )
-    lines.append(f"  destroy:      amd-gpu-lease destroy {lease.get('run_id')}")
+    lines.append(
+        f"  destroy:      amd-gpu-lease destroy {lease.get('run_id')} "
+        f"--provider {lease.get('provider')}"
+    )
     return lines
 
 
 def _format_destroy_text(payload: dict[str, Any]) -> list[str]:
+    title = "ABSENCE CONFIRMED" if payload.get("state") == "failed" else "DESTROYED"
     lines = [
-        f"DESTROYED ({payload.get('provider')})",
+        f"{title} ({payload.get('provider')})",
         f"  state:        {payload.get('state')}",
         f"  instance_id:  {payload.get('instance_id') or '-'}",
     ]
@@ -807,6 +882,14 @@ def _format_run_text(outcome: dict[str, Any]) -> list[str]:
         lines.append(f"  verify_rc:    {outcome['verify_returncode']}")
     if outcome.get("error"):
         lines.append(f"  error:        {outcome['error']}")
+    if outcome.get("error_code"):
+        lines.append(
+            f"  guidance:     code={outcome['error_code']} "
+            f"retryable={outcome.get('retryable')} "
+            f"safe_to_provision={outcome.get('safe_to_provision')}"
+        )
+    if outcome.get("next_action"):
+        lines.append(f"  next_action:  {outcome['next_action']}")
     for stream_name in ("stdout", "stderr"):
         text = str(remote.get(stream_name) or "").strip() if remote else ""
         if text:
@@ -970,6 +1053,18 @@ def _run_init_command(args: argparse.Namespace) -> int:
             )
             if missing:
                 payload["missing_scopes"] = missing
+                payload.update(
+                    FailureGuidance(
+                        error_code="MISSING_TOKEN_SCOPES",
+                        retryable=False,
+                        safe_to_provision=False,
+                        next_action=(
+                            f"Regenerate the {resolved_provider} token with required "
+                            f"scopes ({', '.join(missing)}) and re-run 'amd-gpu-lease "
+                            f"init --provider {resolved_provider}'."
+                        ),
+                    ).to_dict()
+                )
                 text_lines.append(
                     f"Scope check FAILED; missing or unauthorized: {', '.join(missing)}"
                 )
@@ -1028,6 +1123,30 @@ def _dispatch_catalog_commands(
         )
         result = svc.query_offers(query)
         doc = result.to_dict()
+        if args.strict and not result.ok:
+            if not result.query_complete:
+                strict_guidance = FailureGuidance(
+                    error_code="CATALOG_INCOMPLETE",
+                    retryable=True,
+                    safe_to_provision=False,
+                    next_action=(
+                        "Inspect provider_status for API errors or unconfigured "
+                        "providers before selecting an offer; do not claim zero "
+                        "stock from an incomplete query."
+                    ),
+                )
+            else:
+                strict_guidance = FailureGuidance(
+                    error_code="NO_MATCHING_OFFERS",
+                    retryable=False,
+                    safe_to_provision=False,
+                    next_action=(
+                        "Report that no offers matched the requested GPU, topology, "
+                        "or region filters and confirm any change with the user "
+                        "before provisioning."
+                    ),
+                )
+            doc.update(strict_guidance.to_dict())
         _emit(doc, as_json=args.json, text_lines=_format_offers_text(doc))
         return 1 if args.strict and not result.ok else 0
     if cmd == "serve-catalog":
@@ -1078,8 +1197,13 @@ def _dispatch(manager: LeaseManager, args: argparse.Namespace) -> int:
         _emit(data, as_json=args.json, text_lines=_format_catalog_text(data))
         return 0
     if cmd == "status":
-        doc = manager.status(project=args.project).to_dict()
-        _emit(doc, as_json=args.json, text_lines=_format_status_text(doc))
+        report = manager.status(project=args.project, run_id=args.run_id)
+        if args.compact:
+            doc = report.to_compact_dict()
+            _emit(doc, as_json=args.json, text_lines=_format_status_compact_text(doc))
+        else:
+            doc = report.to_dict()
+            _emit(doc, as_json=args.json, text_lines=_format_status_text(doc))
         return 0
     if cmd == "destroy":
         res = manager.destroy(
@@ -1087,6 +1211,7 @@ def _dispatch(manager: LeaseManager, args: argparse.Namespace) -> int:
             salvage_dir=args.salvage_dir,
             salvage_artifacts=tuple(args.expect or ()),
             skip_salvage=args.no_salvage,
+            confirm_absent=args.confirm_absent,
         )
         payload = res if isinstance(res, dict) else res.to_dict()
         _emit(payload, as_json=args.json, text_lines=_format_destroy_text(payload))
@@ -1177,16 +1302,52 @@ def _dispatch_provision(manager: LeaseManager, args: argparse.Namespace) -> int:
 def _infer_provider_from_lease(args: argparse.Namespace) -> str | None:
     if getattr(args, "provider", None):
         return str(args.provider)
+    lookup: str | None = None
     if args.subcommand in {"destroy", "watchdog"}:
-        lookup = args.target if args.subcommand == "destroy" else args.run_id
+        lookup = str(args.target if args.subcommand == "destroy" else args.run_id)
+    elif args.subcommand == "status" and getattr(args, "run_id", None):
+        lookup = str(args.run_id)
+    if lookup is not None:
         base_cfg = load_config()
         store = LeaseStore(base_cfg.state_dir)
         for lease in store.list_active():
-            if lease.run_id == str(lookup) or (
-                lease.instance_id is not None and str(lease.instance_id) == str(lookup)
+            if lease.run_id == lookup or (
+                lease.instance_id is not None and str(lease.instance_id) == lookup
             ):
                 return lease.provider
+        if args.subcommand == "status":
+            archived = store.load_archived(lookup)
+            if archived is not None:
+                return archived.provider
     return None
+
+
+def _emit_error(
+    exc: BaseException,
+    *,
+    message: str,
+    provider: str | None,
+    subcommand: str | None,
+    as_json: bool,
+    token: str | None,
+) -> None:
+    guidance = classify_failure(exc, provider=provider, subcommand=subcommand)
+    payload = {
+        "ok": False,
+        "error": redact_diagnostics(message, token),
+        **guidance.to_dict(),
+    }
+    payload["next_action"] = redact_diagnostics(str(payload["next_action"]), token)
+    if as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+    prefix = (
+        "error"
+        if isinstance(exc, KeyboardInterrupt)
+        else f"error [{payload['error_code']}]"
+    )
+    print(f"{prefix}: {payload['error']}", file=sys.stderr)
+    print(f"next_action: {payload['next_action']}", file=sys.stderr)
 
 
 def main(
@@ -1198,6 +1359,15 @@ def main(
     parser = build_parser()
     args = parser.parse_args(argv)
     token: str | None = None
+    err_provider: str | None = (
+        manager.provider_name
+        if manager is not None
+        else (
+            args.provider
+            if isinstance(getattr(args, "provider", None), str)
+            else DEFAULT_PROVIDER
+        )
+    )
     try:
         cat_rc = _dispatch_catalog_commands(args, catalog_service=catalog_service)
         if cat_rc is not None:
@@ -1206,25 +1376,29 @@ def main(
         if active_manager is None:
             resolved_provider = _infer_provider_from_lease(args)
             cfg = load_config(provider=resolved_provider)
+            err_provider = cfg.provider
             token, warnings = load_token(cfg.credentials_path, provider=cfg.provider)
             active_manager = _build_manager(cfg, token, warnings)
         return _dispatch(active_manager, args)
-    except KeyboardInterrupt:
-        if getattr(args, "json", False):
-            print(
-                json.dumps(
-                    {"ok": False, "error": "Interrupted"}, indent=2, ensure_ascii=False
-                )
-            )
-        else:
-            print("error: Interrupted", file=sys.stderr)
+    except KeyboardInterrupt as exc:
+        _emit_error(
+            exc,
+            message="Interrupted",
+            provider=err_provider,
+            subcommand=args.subcommand,
+            as_json=getattr(args, "json", False),
+            token=token,
+        )
         return 130
     except Exception as exc:
-        msg = redact_diagnostics(str(exc) or type(exc).__name__, token)
-        if getattr(args, "json", False):
-            print(json.dumps({"ok": False, "error": msg}, indent=2, ensure_ascii=False))
-        else:
-            print(f"error: {msg}", file=sys.stderr)
+        _emit_error(
+            exc,
+            message=str(exc) or type(exc).__name__,
+            provider=err_provider,
+            subcommand=args.subcommand,
+            as_json=getattr(args, "json", False),
+            token=token,
+        )
         return 1
 
 

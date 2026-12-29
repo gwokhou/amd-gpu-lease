@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,9 @@ class FakeDevCloudTransport:
     next_droplet_id: int = 1001
     status_progression: list[str] = field(default_factory=lambda: ["new", "active"])
     ambiguous_create_timeout: bool = False
+    hide_droplet_list: bool = False
+    run_lookup_error: int | None = None
+    delete_error: int | None = None
     delete_404_delay_polls: int = 0
     never_404_on_delete: bool = False
     custom_images_next_link: str | None = None
@@ -44,6 +49,11 @@ class FakeDevCloudTransport:
     requested_urls: list[str] = field(default_factory=list)
     _get_counts: dict[int, int] = field(default_factory=dict)
     _deleted_polls_left: dict[int, int] = field(default_factory=dict)
+    public_ip: str = "198.51.100.42"
+    on_create: Callable[[dict[str, Any]], None] | None = None
+    _create_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         if not self.sizes:
@@ -207,6 +217,12 @@ class FakeDevCloudTransport:
             return self._handle_images(query)
         if method == "GET" and path == "/v2/droplets":
             tag_filter = (query.get("tag_name") or [None])[0]
+            if tag_filter and self.run_lookup_error is not None:
+                return self._json_resp(
+                    self.run_lookup_error, {"message": "lookup failed"}
+                )
+            if self.hide_droplet_list:
+                return self._json_resp(200, {"droplets": []})
             items = [
                 d
                 for d in self.droplets.values()
@@ -214,7 +230,8 @@ class FakeDevCloudTransport:
             ]
             return self._json_resp(200, {"droplets": items})
         if method == "POST" and path == "/v2/droplets":
-            return self._handle_create_droplet(payload or {})
+            with self._create_lock:
+                return self._handle_create_droplet(payload or {})
         if path.startswith("/v2/droplets/"):
             droplet_id = int(path.rsplit("/", 1)[-1])
             if method == "GET":
@@ -266,7 +283,7 @@ class FakeDevCloudTransport:
             "image": {"slug": str(payload["image"])},
             "networks": {
                 "v4": (
-                    [{"type": "public", "ip_address": "198.51.100.42"}]
+                    [{"type": "public", "ip_address": self.public_ip}]
                     if init_status == "active"
                     else []
                 )
@@ -276,6 +293,8 @@ class FakeDevCloudTransport:
         }
         self.droplets[droplet_id] = droplet
         self._get_counts[droplet_id] = 0
+        if self.on_create is not None:
+            self.on_create(droplet)
         if self.ambiguous_create_timeout:
             self.ambiguous_create_timeout = False
             raise ProviderAPIError(None, "Transport error: read timed out")
@@ -303,13 +322,15 @@ class FakeDevCloudTransport:
         droplet["status"] = new_status
         if new_status == "active":
             droplet["networks"] = {
-                "v4": [{"type": "public", "ip_address": "198.51.100.42"}]
+                "v4": [{"type": "public", "ip_address": self.public_ip}]
             }
         return self._json_resp(200, {"droplet": droplet})
 
     def _handle_delete_droplet(
         self, droplet_id: int
     ) -> tuple[int, dict[str, str], bytes]:
+        if self.delete_error is not None:
+            return self._json_resp(self.delete_error, {"message": "delete failed"})
         if droplet_id not in self.droplets:
             return self._json_resp(404, {"message": "not found"})
         if self.never_404_on_delete:
@@ -318,6 +339,7 @@ class FakeDevCloudTransport:
         if self.delete_404_delay_polls > 0:
             self._deleted_polls_left[droplet_id] = self.delete_404_delay_polls
         else:
+            self._deleted_polls_left.pop(droplet_id, None)
             self.droplets.pop(droplet_id, None)
         return self._json_resp(204, None)
 

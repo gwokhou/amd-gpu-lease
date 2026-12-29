@@ -6,24 +6,30 @@ from __future__ import annotations
 
 import base64
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from amd_gpu_lease.cli import main
 from amd_gpu_lease.config import LeaseConfig, load_config, load_token
+from amd_gpu_lease.http_client import ProviderAPIError
 from amd_gpu_lease.models import (
     ConnectivityReport,
     ConnectivityVerdict,
+    LeaseRuntimeError,
     LeaseState,
     RemoteRunResult,
 )
+from amd_gpu_lease.providers import build_provider_client
 from amd_gpu_lease.providers.digitalocean import DigitalOceanV2Provider
 from amd_gpu_lease.providers.hotaisle import HotAisleProvider
 from amd_gpu_lease.providers.runpod import RunPodProvider
 from amd_gpu_lease.providers.vultr import VultrProvider
 from amd_gpu_lease.state_machine import LeaseManager, ProvisionSpec, RunJobSpec
 from amd_gpu_lease.store import LeaseStore
+from tests.test_store import _sample_lease
 
 
 def _make_ssh_keypair(tmp_path: Path) -> tuple[Path, str]:
@@ -141,6 +147,228 @@ class _DictTransport:
         status, payload = self._handler(method, url, headers, parsed_body)
         encoded = json.dumps(payload).encode("utf-8") if payload is not None else b""
         return status, {"content-type": "application/json"}, encoded
+
+
+@pytest.mark.parametrize(
+    ("provider", "key"),
+    [
+        ("devcloud", "droplets"),
+        ("digitalocean", "droplets"),
+        ("vultr", "bare_metals"),
+        ("runpod", "pods"),
+        ("hotaisle", "virtual_machines"),
+    ],
+)
+def test_instance_lists_reject_malformed_inventory_but_allow_empty(
+    provider: str, key: str
+) -> None:
+    invalid = [
+        None,
+        {"message": "private diagnostics"},
+        {key: {}},
+        {key: [{"id": "valid"}, None]},
+        {key: [{}]},
+        {key: [{"id": " "}]},
+        {key: [{"id": True}]},
+    ]
+    pages = iter([*invalid, {key: []}])
+    client = build_provider_client(
+        LeaseConfig(provider=provider, provider_team="test-team"),
+        "test-token",
+        transport=_DictTransport(lambda *_: (200, next(pages))),
+    )
+    for _ in invalid:
+        with pytest.raises(ProviderAPIError) as failure:
+            client.list_instances()
+        assert "private diagnostics" not in str(failure.value)
+    assert client.list_instances() == []
+
+
+@pytest.mark.parametrize(
+    ("provider", "key"),
+    [
+        ("runpod", None),
+        ("runpod", "data"),
+        ("hotaisle", None),
+        ("hotaisle", "vms"),
+        ("hotaisle", "instances"),
+        ("hotaisle", "items"),
+        ("hotaisle", "results"),
+        ("hotaisle", "data"),
+    ],
+)
+def test_instance_lists_preserve_alternative_formats(
+    provider: str, key: str | None
+) -> None:
+    rows = [{"id": "pod1"}] if provider == "runpod" else [{"name": "vm1"}]
+    body = {key: rows} if key else rows
+    client = build_provider_client(
+        LeaseConfig(provider=provider, provider_team="test-team"),
+        "test-token",
+        transport=_DictTransport(lambda *_: (200, body)),
+    )
+    assert [i.id for i in client.list_instances()] == [
+        "pod1" if provider == "runpod" else "vm1"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("provider", "first"),
+    [
+        ("devcloud", {"droplets": [{"id": 1}], "links": {"pages": {"next": "2"}}}),
+        ("vultr", {"bare_metals": [{"id": "vm"}], "meta": {"links": {"next": "2"}}}),
+    ],
+)
+def test_instance_lists_reject_invalid_second_page(
+    provider: str, first: dict[str, Any]
+) -> None:
+    pages = iter([first, {"message": "maintenance"}])
+    client = build_provider_client(
+        LeaseConfig(provider=provider),
+        "test-token",
+        transport=_DictTransport(lambda *_: (200, next(pages))),
+    )
+    with pytest.raises(ProviderAPIError):
+        client.list_instances()
+
+
+@pytest.mark.parametrize(
+    "metadata", [{"meta": {"total": 1}}, {"links": {"pages": {"next": "2"}}}]
+)
+def test_empty_droplet_page_cannot_confirm_incomplete_inventory(
+    metadata: dict[str, Any],
+) -> None:
+    client = DigitalOceanV2Provider(
+        "test-token",
+        transport=_DictTransport(lambda *_: (200, {"droplets": [], **metadata})),
+    )
+    with pytest.raises(ProviderAPIError):
+        client.list_instances(tag_name="run:lost")
+
+
+@pytest.mark.parametrize(
+    ("provider", "first", "second"),
+    [
+        ("runpod", "pods", "data"),
+        ("hotaisle", "items", "results"),
+        ("hotaisle", "virtual_machines", "data"),
+    ],
+)
+def test_instance_lists_reject_conflicting_aliases(
+    provider: str, first: str, second: str
+) -> None:
+    live = [{"id": "live", "status": "RUNNING"}]
+    pages = iter(
+        [
+            {first: [], second: live},
+            {first: live, second: []},
+            {first: live, second: live},
+            {first: [], second: []},
+        ]
+    )
+    client = build_provider_client(
+        LeaseConfig(provider=provider, provider_team="test-team"),
+        "test-token",
+        transport=_DictTransport(lambda *_: (200, next(pages))),
+    )
+    for _ in range(2):
+        with pytest.raises(ProviderAPIError):
+            client.list_instances()
+    assert [vm.id for vm in client.list_instances()] == ["live"]
+    assert client.list_instances() == []
+
+
+def test_hotaisle_absence_requires_original_team_and_consistent_lists(
+    tmp_path: Path,
+) -> None:
+    cfg = LeaseConfig(provider="hotaisle", state_dir=tmp_path)
+    rows = [{"id": "live", "state": "running"}]
+    tr = _DictTransport(lambda *_: (200, {"items": [], "results": rows}))
+    client = HotAisleProvider("token", team="original", transport=tr)
+    mgr = LeaseManager(cfg, client)
+    lease = _sample_lease()
+    pending = replace(
+        lease,
+        provider="hotaisle",
+        state=LeaseState.FAILED,
+        instance_id=None,
+        account_scope=client.lease_scope(lease.run_id),
+    )
+    mgr.store.save(pending)
+    with pytest.raises(ProviderAPIError):
+        mgr.destroy(lease.run_id, confirm_absent=True)
+    rows.clear()
+    other = LeaseManager(cfg, HotAisleProvider("token", team="other", transport=tr))
+    with pytest.raises(LeaseRuntimeError):
+        other.destroy(lease.run_id, confirm_absent=True)
+    assert mgr.store.list_active() == [pending]
+    mgr.destroy(lease.run_id, confirm_absent=True)
+    assert not mgr.store.list_active()
+    assert all(method == "GET" for method, *_ in tr.requests)
+
+
+@pytest.mark.parametrize(
+    ("provider", "body"),
+    [
+        ("devcloud", {"droplets": [{"id": 1, "networks": "unknown"}]}),
+        ("digitalocean", {"droplets": [{"id": 1, "tags": 42}]}),
+        ("vultr", {"bare_metals": [{"id": "vm", "tags": 42}]}),
+        ("hotaisle", [{"id": "vm", "ssh_port": "unknown"}]),
+        ("runpod", [{"id": "pod", "gpu": {"count": "unknown"}}]),
+    ],
+)
+def test_unparseable_instances_raise_provider_errors(provider: str, body: Any) -> None:
+    client = build_provider_client(
+        LeaseConfig(provider=provider, provider_team="test-team"),
+        "test-token",
+        transport=_DictTransport(lambda *_: (200, body)),
+    )
+    with pytest.raises(ProviderAPIError):
+        client.list_instances()
+
+
+@pytest.mark.parametrize("bad_lookup", [1, 2])
+def test_runpod_malformed_recovery_keeps_provision_unconfirmed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], bad_lookup: int
+) -> None:
+    pod: dict[str, Any] = {}
+    lookups = 0
+
+    def handler(method: str, url: str, headers: Any, body: Any) -> tuple[int, Any]:
+        nonlocal lookups
+        if "/catalog/gpus" in url:
+            return 200, {"gpus": [{"id": "MI300X", "name": "MI300X"}]}
+        if method == "POST":
+            pod.update(id="pod1", name=body["name"], status="RUNNING")
+            return 504, {}
+        if not pod:
+            return 200, []
+        lookups += 1
+        if lookups == bad_lookup:
+            return 200, {"pods": [{**pod, "gpu": {"count": "unknown"}}]}
+        return 200, {"maintenance": True}
+
+    tr = _DictTransport(handler)
+    client = RunPodProvider("test-token", transport=tr, sleep_fn=lambda _: None)
+    cfg = LeaseConfig(
+        provider="runpod",
+        default_region="any",
+        default_size="runpod-mi300x-1x",
+        default_image="rocm/pytorch:latest",
+        default_ssh_key_path=tmp_path / "test",
+        state_dir=tmp_path / "state",
+    )
+    mgr = LeaseManager(
+        cfg, client, executor=_RecordingExecutor(), sleep_fn=lambda _: None
+    )
+    assert main(["up", "--no-wait", "--project", "test", "--json"], manager=mgr) == 1
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["error_code"] == "PROVISION_UNCONFIRMED"
+    assert not failure["safe_to_provision"] and not failure["retryable"]
+    assert lookups == 2
+    assert [method for method, *_ in tr.requests if method != "GET"] == ["POST"]
+    (lease,) = mgr.store.list_active()
+    assert lease.state == LeaseState.FAILED and lease.instance_id is None
 
 
 def test_digitalocean_provider_mi325x_and_config(
@@ -409,6 +637,15 @@ def test_runpod_provider_nat_ssh_port_and_container_pod_lifecycle(
     assert outcome.lease.state == LeaseState.DESTROYED
     assert probed_ports == [41022]
     assert ("run", "203.0.113.88", 41022, "root") in executor.calls
+
+    lease = mgr.up(project="debug")
+    assert "Resume work" in mgr.status().to_compact_dict()["next_action"]
+    for mapping in ({}, {"22": 42022}):
+        pods["pod_amd_42"]["portMappings"] = mapping
+        report = mgr.status(run_id=lease.run_id).to_compact_dict()
+        assert "Resume work" not in report["next_action"]
+        assert report["leases"][0]["ssh_port"] == mapping.get("22")
+    mgr.destroy(lease.run_id)
 
 
 def test_vultr_provider_bare_metal_base64_user_data_and_pagination(

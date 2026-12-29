@@ -33,7 +33,7 @@ jobs:
 
       - name: Validate example shell scripts and CLI smoke checks
         run: |
-          bash -n examples/vllm_pr_test.sh
+          for script in examples/*.sh; do bash -n "$script"; done
           uv run amd-gpu-lease --version
 
       - name: Run unit tests

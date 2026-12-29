@@ -74,11 +74,20 @@ class LeaseStore:
     def save(self, record: LeaseRecord) -> Path:
         self.ensure_dirs()
         target = self._lease_path(record.run_id)
-        _atomic_write_json(target, record.to_dict())
+        _atomic_write_json(
+            target, {**record.to_dict(), "account_scope": record.account_scope}
+        )
         return target
 
     def load(self, run_id: str) -> LeaseRecord | None:
         target = self._lease_path(run_id)
+        if not target.is_file():
+            return None
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return LeaseRecord.from_dict(data)
+
+    def load_archived(self, run_id: str) -> LeaseRecord | None:
+        target = self._archive_path(run_id)
         if not target.is_file():
             return None
         data = json.loads(target.read_text(encoding="utf-8"))
