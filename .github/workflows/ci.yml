@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dev dependencies
+        run: uv sync --group dev
+
+      - name: Lint and format check
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Type check
+        run: uv run ty check
+
+      - name: Validate example shell scripts and CLI smoke checks
+        run: |
+          bash -n examples/vllm_pr_test.sh
+          uv run amd-gpu-lease --version
+
+      - name: Run unit tests
+        run: uv run pytest -v
+
+      - name: Build wheel and sdist
+        if: matrix.python-version == '3.12'
+        run: uv build

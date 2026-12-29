@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "amd-gpu-lease"
+version = "0.2.0"
+description = "Fail-closed multi-provider AMD GPU lease state machine, real-time catalog service, CLI, and coding-agent skill"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Guohao Zhang" }]
+requires-python = ">=3.11"
+keywords = [
+    "amd",
+    "rocm",
+    "mi300x",
+    "mi325x",
+    "mi355x",
+    "devcloud",
+    "digitalocean",
+    "hotaisle",
+    "runpod",
+    "vultr",
+    "vllm",
+    "gpu",
+    "lease",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Systems Administration",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/gwokhou/amd-gpu-lease"
+Repository = "https://github.com/gwokhou/amd-gpu-lease"
+Issues = "https://github.com/gwokhou/amd-gpu-lease/issues"
+
+[project.scripts]
+amd-gpu-lease = "amd_gpu_lease.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.11.0",
+    "ty>=0.0.1a1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/amd_gpu_lease"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
