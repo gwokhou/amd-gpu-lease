@@ -30,7 +30,7 @@ still report node cost. `--include-unavailable` is for diagnosis.
 - Refresh before spending. Check `available`, model, `gpu_count`, `regions`,
   VRAM, image, and the provider verification tier. Select an explicit
   `size_slug` and one supported region matching the request. Respect a requested
-  region even if it is not first in the list. See [provider details](./provider_specifics.md).
+  region even if it is not first in the list. See provider details (`amd-gpu-lease skill providers`).
 
 ## Reconcile and price the exact plan
 
@@ -44,7 +44,7 @@ amd-gpu-lease status --provider "$PROVIDER" --json
 Review `active_leases`, `orphan_cloud_instance_ids` and expired or stale records.
 `total_cloud_instances` counts all returned instances, including unmanaged ones.
 Leave unrelated instances alone. Stop on unresolved managed leases or failed
-checks and follow [recovery](./recovery_and_cleanup.md).
+checks and follow recovery (`amd-gpu-lease skill recovery`).
 
 For the selected provider, set `PROJECT`, `SIZE`, `REGION`, `IMAGE` and `TTL` from
 the agreed plan. Check the account, local key and selected image.

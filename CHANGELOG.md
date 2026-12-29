@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.0 (2026-12-29)
+
+### Coding-agent skill
+
+- `amd-gpu-lease skill` shows the installed CLI version, safety checks and available workflows. Read a specific guide with `amd-gpu-lease skill recovery` or `amd-gpu-lease skill run`. All guides work offline without credentials.
+- **Upgrading from v0.4.0 or earlier?** Upgrade the CLI first, then [replace the old skill once](README.md#upgrading-the-skill). The agent now reads guides from the CLI it runs, so the guides follow future CLI upgrades and rollbacks. CLI-only users need no extra installation.
+
 ## v0.4.0 (2026-12-29)
 
 ### Upgrading from v0.3.0
@@ -24,7 +31,7 @@
 
 ### Examples and offline testing
 
-- Added a [PyTorch ROCm smoke test](examples/rocm_smoke_test.sh) and a [standalone HIP kernel check](examples/hip_kernel_test.sh). Both support `--dry-run`. The agent skill now separates [general ROCm workflows](skills/amd-gpu-lease/references/rocm_workflows.md) from [vLLM workflows](skills/amd-gpu-lease/references/vllm_workflows.md).
+- Added a [PyTorch ROCm smoke test](examples/rocm_smoke_test.sh) and a [standalone HIP kernel check](examples/hip_kernel_test.sh). Both support `--dry-run`. The agent skill now separates [general ROCm workflows](https://github.com/gwokhou/amd-gpu-lease/blob/v0.4.0/skills/amd-gpu-lease/references/rocm_workflows.md) from [vLLM workflows](https://github.com/gwokhou/amd-gpu-lease/blob/v0.4.0/skills/amd-gpu-lease/references/vllm_workflows.md).
 - Added an [offline simulator](tests/sim_harness.py) that tracks instance lifetimes and simulated charges across CLI and SDK calls. [Hypothesis state machine tests](tests/test_lease_properties.py) check concurrency limits, authorized deletion, teardown reports, uncertain creates and read-only status and previews. Hypothesis is a development dependency only.
 
 ### Live verification on AMD Developer Cloud

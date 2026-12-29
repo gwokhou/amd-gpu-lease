@@ -25,7 +25,6 @@ from tests.fakes import FakeDevCloudTransport
 from tests.sim_harness import OfflineSimEnv
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL_DIR = ROOT / "skills" / "amd-gpu-lease"
 VLLM_RECIPE = ROOT / "examples" / "vllm_pr_test.sh"
 ROCM_SMOKE_RECIPE = ROOT / "examples" / "rocm_smoke_test.sh"
 HIP_KERNEL_RECIPE = ROOT / "examples" / "hip_kernel_test.sh"
@@ -453,22 +452,27 @@ def test_sim_subprocess_e2e_generic_and_sglang_omit_vllm_with_control(
         sim.add_framework_images()
         env = sim.env_vars()
 
-        # 1. Verify skill routing maps generic ROCm/PyTorch/HIP/AITER/SGLang requests
-        #    to rocm_workflows.md (not vllm_workflows.md).
-        skill_text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        # 1. The run guide keeps generic ROCm jobs separate from the vLLM recipe.
+        skill_text = subprocess.check_output(
+            ["amd-gpu-lease", "skill"], cwd=sim.work_dir, env=env, text=True, timeout=10
+        )
         rocm_row = next(
             line
             for line in skill_text.splitlines()
-            if "./references/rocm_workflows.md" in line
+            if "ROCm workflows" in line and "amd-gpu-lease skill run" in line
         )
         for keyword in ("ROCm", "PyTorch", "HIP", "AITER", "SGLang"):
             assert keyword in rocm_row
-        rocm_doc = " ".join(
-            (SKILL_DIR / "references" / "rocm_workflows.md")
-            .read_text(encoding="utf-8")
-            .lower()
-            .split()
+        run_guide = subprocess.check_output(
+            ["amd-gpu-lease", "skill", "run"],
+            cwd=sim.work_dir,
+            env=env,
+            text=True,
+            timeout=10,
         )
+        generic, vllm = run_guide.split("## vLLM workflows")
+        assert "vllm_pr_test.sh" in vllm
+        rocm_doc = " ".join(generic.lower().split())
         assert "do not add vllm requirements" in rocm_doc
         assert "import vllm" not in rocm_doc
 

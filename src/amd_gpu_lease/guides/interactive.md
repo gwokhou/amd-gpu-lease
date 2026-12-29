@@ -1,7 +1,7 @@
 # Mode B · multiple rounds on one lease
 
 Use a single short lease for rapid edits. Stage the first iteration and review
-the [exact plan](./discovery_and_selection.md) before provisioning. These
+the exact plan (`amd-gpu-lease skill discovery`) before provisioning. These
 examples target a DevCloud VM with Docker, a verified `rocm` image and
 direct SSH. Run from a stable local directory in one Bash session.
 
@@ -16,7 +16,7 @@ amd-gpu-lease "${up[@]}" --dry-run
 
 Only after authorization run `amd-gpu-lease "${up[@]}" >"$OUT/lease.json"`.
 Check the exit code and JSON immediately. If unsuccessful or missing an ID,
-go to [recovery](./recovery_and_cleanup.md). Record the destroy command before
+go to recovery (`amd-gpu-lease skill recovery`). Record the destroy command before
 connecting. `ready` indicates the SSH banner was detected. Authentication,
 Docker readiness and the GPU still need checking.
 
@@ -85,4 +85,4 @@ Check `state` and `artifact_audit` in `destroy.json` and confirm the target
 is absent from status (or run
 `amd-gpu-lease status --provider "$PROVIDER" --run-id "$RUN_ID" --compact --json`
 after context loss to confirm `teardown_confirmed=true`). Use
-[recovery](./recovery_and_cleanup.md) on uncertainty.
+recovery (`amd-gpu-lease skill recovery`) on uncertainty.

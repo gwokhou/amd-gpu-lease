@@ -10,6 +10,7 @@ import json
 import sys
 from collections.abc import Callable, Sequence
 from copy import copy
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -136,6 +137,14 @@ def build_parser(*, prog: str = "amd-gpu-lease") -> argparse.ArgumentParser:
         version=f"%(prog)s {__version__}",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_skill = sub.add_parser("skill", help="Read this CLI's agent guides offline")
+    p_skill.add_argument(
+        "topic",
+        nargs="?",
+        choices=("discovery", "run", "interactive", "sdk", "recovery", "providers"),
+        help="Show a workflow guide (default: overview and safety checks)",
+    )
 
     p_prov = sub.add_parser(
         "providers",
@@ -1369,6 +1378,12 @@ def main(
         )
     )
     try:
+        if args.subcommand == "skill":
+            topic = args.topic or "overview"
+            guide = files("amd_gpu_lease") / "guides" / f"{topic}.md"
+            content = guide.read_text(encoding="utf-8")
+            print(f"amd-gpu-lease {__version__}\n\n{content}", end="")
+            return 0
         cat_rc = _dispatch_catalog_commands(args, catalog_service=catalog_service)
         if cat_rc is not None:
             return cat_rc

@@ -25,4 +25,4 @@ On Docker VMs `run --in-container rocm` waits for the container, copies
 `CMAKE_BUILD_PARALLEL_LEVEL` from host `nproc`. On timeout or watchdog recovery
 the copy back is best effort. Put expected artifacts under the synced directory.
 `up` only records the container for salvage. Follow the
-[interactive guide](./interactive_debugging.md) for commands and uploads.
+interactive guide (`amd-gpu-lease skill interactive`) for commands and uploads.

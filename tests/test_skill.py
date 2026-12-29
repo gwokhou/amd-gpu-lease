@@ -20,9 +20,33 @@ from tests.fakes import FakeDevCloudTransport
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "amd-gpu-lease"
+CLI = Path(sys.executable).with_name("amd-gpu-lease")
 RECIPE = ROOT / "examples" / "vllm_pr_test.sh"
 ROCM_SMOKE_RECIPE = ROOT / "examples" / "rocm_smoke_test.sh"
 HIP_KERNEL_RECIPE = ROOT / "examples" / "hip_kernel_test.sh"
+
+
+def test_skill_entry_delegates_to_the_active_cli() -> None:
+    entry = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    assert "name: amd-gpu-lease" in entry
+    assert re.findall(r"`(amd-gpu-lease [^`]+)`", entry) == ["amd-gpu-lease skill"]
+    assert "references/" not in entry
+    assert not (SKILL / "references").exists()
+
+
+def test_skill_overview_works_offline_outside_checkout(tmp_path: Path) -> None:
+    config = tmp_path / "amd-gpu-lease" / "config.json"
+    config.parent.mkdir()
+    config.write_text("invalid config must not prevent reading guides")
+    env = {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path)}
+    version = subprocess.check_output([CLI, "--version"], text=True).strip()
+    overview = subprocess.check_output(
+        [CLI, "skill"], cwd=tmp_path, env=env, text=True, timeout=10
+    )
+    assert version in overview
+    assert "amd-gpu-lease skill recovery" in overview
+    assert "explicit paid intent" in overview
+    assert "Never treat missing command output as confirmed destruction" in overview
 
 
 def test_vllm_recipe_preview_pins_offer(
@@ -138,24 +162,26 @@ def test_hip_example_rejects_nan_device_output(tmp_path: Path) -> None:
     assert failed.returncode == 1
 
 
-def test_skill_links_and_shell_examples() -> None:
-    entry = (SKILL / "SKILL.md").read_text()
-    refs = {
-        "discovery_and_selection.md",
-        "ephemeral_jobs.md",
-        "interactive_debugging.md",
-        "recovery_and_cleanup.md",
-        "provider_specifics.md",
-        "python_sdk_and_env.md",
-        "rocm_workflows.md",
-        "vllm_workflows.md",
+def read_guide(*args: str) -> str:
+    return subprocess.check_output([CLI, "skill", *args], text=True, timeout=10)
+
+
+def test_skill_topics_and_shell_examples() -> None:
+    topics = {
+        "discovery": "Discovery and selection",
+        "run": "one-shot jobs",
+        "interactive": "multiple rounds on one lease",
+        "sdk": "Python SDK",
+        "providers": "Provider differences",
+        "recovery": "Recovery and cleanup",
     }
-    assert refs <= set(re.findall(r"\]\(\./references/([\w.]+)\)", entry))
-    assert not (SKILL / "references" / "vllm_rocm_workflows.md").exists()
-    for path in SKILL.rglob("*.md"):
-        doc = path.read_text()
-        for target in re.findall(r"\]\((\.[^)]+)\)", doc):
-            assert (path.parent / target).is_file(), target
+    overview = read_guide()
+    assert set(re.findall(r"amd-gpu-lease skill (\w+)", overview)) == set(topics)
+    for topic, heading in topics.items():
+        doc = read_guide(topic)
+        assert heading in doc
+        assert "](./" not in doc
+        assert set(re.findall(r"amd-gpu-lease skill (\w+)", doc)) <= set(topics)
         for block in re.findall(r"```bash\n(.*?)```", doc, re.S):
             subprocess.run(["bash", "-n"], input=block, text=True, check=True)
         for line in doc.splitlines():
@@ -164,16 +190,26 @@ def test_skill_links_and_shell_examples() -> None:
                 assert "--dry-run" in line and "--project" in line
 
 
+@pytest.mark.parametrize("topic", ["rocm", "vllm", "../cli.py"])
+def test_skill_rejects_unknown_topics(topic: str) -> None:
+    result = subprocess.run(
+        [CLI, "skill", topic], capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 2
+    assert "invalid choice" in result.stderr
+    assert not result.stdout
+
+
 def test_skill_sdk_example_previews_without_provisioning(
     tmp_path: Path,
     local_cloud: FakeDevCloudTransport,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    reference = (SKILL / "references/python_sdk_and_env.md").read_text()
+    reference = read_guide("sdk")
     code, paid = re.findall(r"```python\n(.*?)```", reference, re.S)
     namespace: dict[str, Any] = {}
-    exec(compile(code, "python_sdk_and_env.md", "exec"), namespace)
+    exec(compile(code, "sdk.md", "exec"), namespace)
     plan = namespace["plan"]
     assert plan["watchdog_enabled"] and plan["no_instance_created"]
     assert plan["size"] == local_cloud.sizes[0]["slug"]
@@ -181,17 +217,17 @@ def test_skill_sdk_example_previews_without_provisioning(
     assert "summary.json" in namespace["job"].command
     namespace["approved_budget_usd"] = 0.01
     with pytest.raises(SystemExit, match="budget"):
-        exec(compile(paid, "python_sdk_and_env.md", "exec"), namespace)
+        exec(compile(paid, "sdk.md", "exec"), namespace)
     local_cloud.sizes[0]["price_hourly"] = 0
     with pytest.raises(SystemExit, match="priced offer"):
-        exec(compile(code, "python_sdk_and_env.md", "exec"), {})
+        exec(compile(code, "sdk.md", "exec"), {})
     local_cloud.sizes.clear()
     with pytest.raises(SystemExit, match="offer"):
-        exec(compile(code, "python_sdk_and_env.md", "exec"), {})
+        exec(compile(code, "sdk.md", "exec"), {})
     assert all(m == "GET" for m, _, _ in local_cloud.requests_log)
 
 
-@pytest.mark.parametrize("guide", ["ephemeral_jobs", "interactive_debugging"])
+@pytest.mark.parametrize("guide", ["run", "interactive"])
 def test_documented_mode_previews(
     guide: str,
     tmp_path: Path,
@@ -205,7 +241,7 @@ def test_documented_mode_previews(
     (tmp_path / "bench.sh").write_text("echo ok\n")
     with tarfile.open(tmp_path / "bundle.tar.gz", "w:gz") as tar:
         tar.add(tmp_path / "bench.sh", arcname="bench.sh")
-    example = (SKILL / f"references/{guide}.md").read_text()
+    example = read_guide(guide)
     preview = re.findall(r"```bash\n(.*?)```", example, re.S)[0]
     assert "--dry-run" in preview
     run = subprocess.run(
@@ -239,7 +275,7 @@ def test_cleanup_guide_previews_only_the_selected_project(
             "size_slug": local_cloud.sizes[0]["slug"],
             "tags": ["managed-by:amd-gpu-lease", f"project:{project}"],
         }
-    guide = (SKILL / "references/recovery_and_cleanup.md").read_text()
+    guide = read_guide("recovery")
     preview = re.findall(r"```bash\n(.*?)```", guide, re.S)[0]
     proc = subprocess.run(
         ["bash", "-ec", preview],

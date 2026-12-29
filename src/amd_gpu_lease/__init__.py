@@ -9,7 +9,7 @@ from importlib.metadata import PackageNotFoundError, version
 try:
     __version__ = version("amd-gpu-lease")
 except PackageNotFoundError:
-    __version__ = "0.4.0"
+    __version__ = "0.5.0"
 
 from amd_gpu_lease.artifacts import parse_expect_spec
 from amd_gpu_lease.catalog_service import (

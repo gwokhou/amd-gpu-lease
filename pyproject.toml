@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "amd-gpu-lease"
-version = "0.4.0"
+version = "0.5.0"
 description = "On-demand AMD GPU CLI, Python SDK, and coding-agent skill for short ROCm, HIP, PyTorch, AITER, vLLM, and SGLang runs with verified cleanup"
 readme = "README.md"
 license = "Apache-2.0"

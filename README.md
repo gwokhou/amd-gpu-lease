@@ -17,6 +17,8 @@ Rent an AMD GPU (`MI300X`, `MI325X`, `MI350X`, `MI355X`), run a quick test or ke
 
 ## Quick Start
 
+Already using the agent skill? See [Upgrading the skill](#upgrading-the-skill) before replacing an older installation.
+
 You need **Python 3.11+** and **`ssh`/`scp`** on `PATH` (Linux tested; macOS/WSL2 untested; native Windows unsupported). Your local `~/.ssh/*.pub` key is matched automatically against the public keys in your cloud account.
 
 ```bash
@@ -35,7 +37,7 @@ amd-gpu-lease doctor --provider devcloud
 amd-gpu-lease up --dry-run --provider devcloud --project demo --ttl 20
 ```
 
-Preview output from `up --dry-run` (add `--json` to any command for scripts or agents):
+Preview output from `up --dry-run` (add `--json` for scripts or agents):
 
 ```text
 DRY-RUN PREFLIGHT PASSED (no instance created; $0.00 billed)
@@ -109,7 +111,7 @@ We also ship ready-to-run scripts in `examples/` (all support `--dry-run`, `SIZE
 - [`examples/rocm_smoke_test.sh`](examples/rocm_smoke_test.sh) — packaged version of the PyTorch check above with an `EXIT` trap so `summary.json` is still written on failure.
 - [`examples/hip_kernel_test.sh`](examples/hip_kernel_test.sh) — compiles and verifies a standalone HIP C++ SAXPY kernel with `hipcc` (no PyTorch or inference framework needed).
 
-See [ROCm workflows](skills/amd-gpu-lease/references/rocm_workflows.md) for profiling (`rocprofv3`), HIP/AITER builds, and 8-GPU collective tests.
+See [ROCm workflows](src/amd_gpu_lease/guides/run.md#rocm-workflows) for profiling (`rocprofv3`), HIP/AITER builds, and 8-GPU collective tests.
 
 ### 2. Advanced Recipe: Testing a vLLM PR
 
@@ -121,7 +123,7 @@ VLLM_IMAGE=<vllm-image-slug> \
   ./examples/vllm_pr_test.sh --dry-run 12345 tests/kernels/core/test_rmsnorm.py
 ```
 
-Remove `--dry-run` to run the paid check. For C++/HIP changes, rebuild the affected extensions instead of copying `.so` files. See [vLLM workflows](skills/amd-gpu-lease/references/vllm_workflows.md).
+Remove `--dry-run` to run the paid check. For C++/HIP changes, rebuild the affected extensions instead of copying `.so` files. See [vLLM workflows](src/amd_gpu_lease/guides/run.md#vllm-workflows).
 
 <details>
 <summary><strong>Notes on <code>--in-container rocm</code>, <code>--upload</code>, and <code>--expect</code></strong></summary>
@@ -201,7 +203,7 @@ amd-gpu-lease destroy <RUN_ID> --provider devcloud --json
 ```
 
 > [!WARNING]
-> `reap --dry-run` is read-only, while bare `reap` deletes expired, failed, or orphaned managed instances in scope. Always inspect targets first, and see [recovery and cleanup](skills/amd-gpu-lease/references/recovery_and_cleanup.md) if a delete ever fails to confirm `404`.
+> `reap --dry-run` is read-only, while bare `reap` deletes expired, failed, or orphaned managed instances in scope. Always inspect targets first, and see [recovery and cleanup](src/amd_gpu_lease/guides/recovery.md) if a delete ever fails to confirm `404`.
 
 If a create times out, **do not repeat it**. A missing list entry can be temporary.
 Check the run ID in the original provider account. If the instance appears, use
@@ -276,10 +278,11 @@ chmod 600 ~/.config/amd-gpu-lease/credentials.env
 
 ## CLI Reference
 
-Every subcommand supports `--json`:
+Use `--json` for machine-readable cloud operations. The offline `skill` command prints Markdown.
 
 | Command | What it does | Costs money? |
 | :--- | :--- | :--- |
+| `skill [topic]` | Read the [agent guides](#coding-agent-skill) bundled with this CLI offline | No |
 | `init` | Show minimal scopes, save `0600` token file, check read scopes | No |
 | `providers` | Show all 5 providers, GPU models, and whether a token is configured | No |
 | `offers` | Search live GPU availability and hourly prices across configured clouds | No |
@@ -325,13 +328,13 @@ plan = manager.plan_provision(
 print(plan)
 ```
 
-Direct `LeaseManager(cfg, client)` construction is for custom/test setups and does not start a watchdog automatically. If you rotate tokens or change endpoints, call `load_manager()` again. See [the SDK guide](skills/amd-gpu-lease/references/python_sdk_and_env.md) for a full paid `run_ephemeral` pattern.
+Direct `LeaseManager(cfg, client)` construction is for custom/test setups and does not start a watchdog automatically. If you rotate tokens or change endpoints, call `load_manager()` again. See [the SDK guide](src/amd_gpu_lease/guides/sdk.md) for a full paid `run_ephemeral` pattern.
 
 ## Coding-Agent Skill
 
-This repo bundles a ready-to-use agent skill at [`skills/amd-gpu-lease/`](skills/amd-gpu-lease/) that teaches coding agents (**Codex**, **Antigravity**, **OpenCode**, **Pi**, **Claude Code**, etc.) to check live stock first, preview spend with `--dry-run`, avoid accidental multi-GPU or stale-lease surprises, and confirm teardown.
+The CLI includes its own [workflow guides](src/amd_gpu_lease/guides/). Run `amd-gpu-lease skill` to see the CLI version, safety checks and available topics. Use `amd-gpu-lease skill recovery` for a specific guide. Both work offline without credentials.
 
-Install **both** the CLI (`uv tool install ...`) and the skill from the same revision:
+**CLI-only users can skip this step.** For Codex, Antigravity, OpenCode, Pi or Claude Code, install the optional [skill entry point](skills/amd-gpu-lease/SKILL.md) once. It tells the agent to read the guides from the executable it will use.
 
 ```bash
 npx skills add gwokhou/amd-gpu-lease -g
@@ -341,6 +344,7 @@ Or without Node.js, clone and symlink:
 
 ```bash
 git clone https://github.com/gwokhou/amd-gpu-lease.git
+mkdir -p ~/.agents/skills
 ln -s "$(pwd)/amd-gpu-lease/skills/amd-gpu-lease" ~/.agents/skills/amd-gpu-lease
 # Agent-specific paths:
 #   Codex:       ~/.codex/skills/amd-gpu-lease
@@ -350,7 +354,23 @@ ln -s "$(pwd)/amd-gpu-lease/skills/amd-gpu-lease" ~/.agents/skills/amd-gpu-lease
 #   Claude Code: ~/.claude/skills/amd-gpu-lease
 ```
 
-*(Note: the skill guides how an agent calls the CLI; it is instructions, not a hard permission boundary inside the CLI itself.)*
+The skill gives the agent instructions. The CLI independently enforces its lease checks.
+
+### Upgrading the skill
+
+**From v0.4.0 or earlier**, review [active leases](#checking-and-cleaning-up-stuck-instances) first. The old CLI lacks the `skill` command, and the old entry point reads a separate copy of the guides. To switch to the default branch with `uv`, replace the CLI first, verify the command, then replace the old skill once. Select the same agents as before. Omit `-g` for a project-local skill.
+
+```bash
+uv tool install --reinstall git+https://github.com/gwokhou/amd-gpu-lease &&
+  amd-gpu-lease skill &&
+  npx skills add gwokhou/amd-gpu-lease -g
+```
+
+If you installed by symlink, update the linked checkout instead of running `npx`. Check that the link still points to `skills/amd-gpu-lease` if you moved the checkout. Start a fresh agent session. If the agent still reads `references/`, check for an older project or user copy of `SKILL.md`.
+
+**Future upgrades** only need `uv tool upgrade amd-gpu-lease` when tracking the default branch. For a pinned release, explicitly install the desired tag or wheel. The active CLI supplies the matching guides on both upgrades and rollbacks.
+
+If `amd-gpu-lease skill` fails, check `command -v amd-gpu-lease` and `amd-gpu-lease --version` in the agent's environment. If you stay on an older CLI without this command, use the skill from that same tag, for example `npx skills add https://github.com/gwokhou/amd-gpu-lease/tree/v0.4.0/skills/amd-gpu-lease -g` for v0.4.0.
 
 ## Development
 

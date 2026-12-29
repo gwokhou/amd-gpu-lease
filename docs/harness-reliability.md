@@ -176,6 +176,6 @@ Keep the simulated provider, watchdog and tool subprocesses together in an
 isolated test environment with only fake credentials. For example, Docker's
 [none network driver](https://docs.docker.com/engine/network/drivers/none/)
 retains IPv4 loopback. Keep model access outside that environment. This makes
-the [skill's authorization rules](../skills/amd-gpu-lease/SKILL.md#L31-L72)
+the [skill's authorization rules](../src/amd_gpu_lease/guides/overview.md#before-spending-or-deleting-anything)
 measurable through effects, following the approach of enforcing repository
 invariants with [executable checks](https://openai.com/index/harness-engineering/).

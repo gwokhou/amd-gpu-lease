@@ -1,14 +1,14 @@
 # Mode C · Python SDK and loopback catalog
 
 Install the same project revision into the Python environment using
-`uv pip install -e .` from a checkout. See [provider differences](./provider_specifics.md)
-for image selection and [ROCm workflows](./rocm_workflows.md) for the verified
+`uv pip install -e .` from a checkout. See provider differences (`amd-gpu-lease skill providers`)
+for image selection and ROCm workflows (`amd-gpu-lease skill run`) for the verified
 DevCloud container layout.
 
 ## Read-only preview
 
 This example targets a DevCloud MI300X and its default prebuilt PyTorch image.
-Run the [account checks](./discovery_and_selection.md) first. For another provider
+Run the account checks (`amd-gpu-lease skill discovery`) first. For another provider
 or image choose the container setting from its actual execution environment.
 For a cross-cloud ranking omit the provider filter and examine every provider
 status before selecting a compatible offer. Pin the region if the user specified one.
@@ -90,8 +90,8 @@ if not outcome.ok or outcome.lease.state != "destroyed":
     raise SystemExit("Check job, artifacts and teardown")
 ```
 
-Inspect the required summary and audit as in [Mode A](./ephemeral_jobs.md).
-An exception during teardown requires [recovery](./recovery_and_cleanup.md).
+Inspect the required summary and audit as in Mode A (`amd-gpu-lease skill run`).
+An exception during teardown requires recovery (`amd-gpu-lease skill recovery`).
 `load_manager` accepts optional `config_path`, `credentials_path` and `state_dir`
 paths. Its detached worker checks the token, API endpoint and effective Hot
 Aisle team before acknowledging startup. On mismatch the original client
