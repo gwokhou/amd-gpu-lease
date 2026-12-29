@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "amd-gpu-lease"
-version = "0.2.0"
+version = "0.3.0"
 description = "Fail-closed multi-provider AMD GPU lease state machine, real-time catalog service, CLI, and coding-agent skill"
 readme = "README.md"
 license = "Apache-2.0"

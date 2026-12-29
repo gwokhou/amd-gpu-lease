@@ -1,76 +1,115 @@
-# Remote Environment Details, Provider Notes & Python SDK (Mode C)
+# Mode C · Python SDK and loopback catalog
 
-## Remote Environment Details (verified on real AMD DevCloud MI300X droplets)
+Install the same project revision into the Python environment using
+`uv pip install -e .` from a checkout. See [provider differences](./provider_specifics.md)
+for image selection and [vLLM / ROCm](./vllm_rocm_workflows.md) for the verified
+DevCloud container layout.
 
-- **SSH goes through port `2222` on DevCloud/DigitalOcean/Vultr:** Some VPN/proxy exits (including TUN mode) silently break outbound port 22 (TCP connects, no SSH banner). The built-in `alt_ssh_port=2222` cloud-init bootstrap is the primary fallback channel. Never clear `ListenStream=` in `ssh.socket` overrides; only append `ListenStream=0.0.0.0:2222` and `ListenStream=[::]:2222`. Host UFW allows `2222/tcp` via `user_data`.
-- **Example MI300X (`gfx942`) container images on AMD DevCloud** *(observed Dec 2026 on live droplets; run `amd-gpu-lease catalog --provider devcloud --json` to confirm current slugs)*: PyTorch and ROCm live inside the `rocm` Docker container (not on host):
-  - `amddeveloperclou-pytorch2100rocm7` (**DevCloud default**): `PyTorch 2.10.0+rocm7.2.0` (`AMD Instinct MI300X VF`); **does not ship `vLLM` or `AITER`**.
-  - `amddeveloperclou-vllm0271vllmomni` (**inference / vendor-kernel stack**): `Python 3.12.16`, `torch 2.13.0+rocm10.0.0` (`hip 7.15`), `triton 3.8.0`, `vllm 0.34.0`, `aiter` (wheel without `csrc/`), and `rocprofv3`. ROCm 10.0 uses **TheRock wheel layout** under `dist-packages/_rocm_sdk_devel` (not `/opt/rocm`), presets `PYTORCH_ROCM_ARCH` to 9 archs (override `PYTORCH_ROCM_ARCH=gfx942` before building custom HIP ops), and requires `rm -f` on any pre-symlinked `.so` before `cmake --install`.
-- **`--in-container rocm` sync boundaries:** Waits for `rocm`, exports `MAX_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL` from `nproc`, copies `--remote-dir` (default `/root/lease_job`) in and out on exit, and runs best-effort `docker cp` before timeout/watchdog salvage. Write **all** `--expect` outputs under `--remote-dir` (e.g., `/root/lease_job/out/...`), never `/tmp/...`.
-- **Host `/shared-docker` bind-mount:** Bind-mounted inside `rocm` at `/shared-docker` to avoid manual `docker cp` round-trips during Mode B multi-step sessions on DevCloud.
-- **Built-in SSH keepalive & transient retry:** `SubprocessSSHExecutor` (`run`, `up`, `destroy`, `mgr.executor`) sets `ServerAliveInterval=5`, `ServerAliveCountMax=6`, and retries pre-exec SOCKS5/SSH resets (`rc=255`) and `scp` drops.
-- **Provider-specific execution notes:**
-  - **`digitalocean`:** Uses the same `/v2/droplets` API as `devcloud`; confirm ROCm/AI image slug via `amd-gpu-lease catalog --provider digitalocean --json`.
-  - **`hotaisle`:** VMs connect as `hotaisle@<ip>` (stored in `lease.ssh_user`), and `--remote-dir` defaults to `/home/hotaisle/lease_job`. Register an SSH key on your Hot Aisle team account first or provisioning returns `HTTP 428`.
-  - **`runpod`:** Container-native Pods expose SSH on a dynamic NAT port (`portMappings["22"]`, persisted in `lease.ssh_port`). Do **not** pass `--in-container` on RunPod—commands already run inside the ROCm container image (`--image rocm/vllm:latest` or `rocm/pytorch:latest`).
-  - **`vultr`:** AMD Instinct plans (`vbm-256c-2048gb-8-mi300x-gpu`, `vbm-256c-3072gb-8-mi325x-gpu`, MI355X) are 8x bare-metal servers; `user_data` is automatically base64-encoded, and `--image` resolves dynamically against `/v2/os` (numeric OS ID or OS name such as `Ubuntu 24.04 LTS x64`).
-- **Execution traps:**
-  - `--upload <bundle>.tar.gz` copies without extracting; remote scripts must `tar -xzf` explicitly.
-  - Inspect Python/C++ op signatures (`inspect.signature` / `torch.ops`) before GPU probing to avoid uncatchable `HSA_STATUS_ERROR_MEMORY_FAULT` (`SIGABRT 134`).
-  - Watch for `ninja -j 1` inside Python multi-process kernel tuners (e.g., AITER `mp_tuner`); build `.so` directly with `ninja -j $(nproc)` if needed.
-  - Wrap Mode A scripts in `trap pack_outputs EXIT` and check `proc.poll() is not None` in HTTP health-wait loops.
+## Read-only preview
 
-## Mode C — Python Library & Real-Time Catalog Service
-
-Install `amd-gpu-lease` into your Python environment (`uv pip install -e .` or `pip install .`):
+This example targets a DevCloud MI300X and its default prebuilt PyTorch image.
+Run the [account checks](./discovery_and_selection.md) first. For another provider
+or image choose the container setting from its actual execution environment.
+For a cross-cloud ranking omit the provider filter and examine every provider
+status before selecting a compatible offer. Pin the region if the user specified one.
 
 ```python
+import json
 from pathlib import Path
-
 from amd_gpu_lease import (
     CatalogService,
-    LeaseManager,
     OfferQuery,
     ProvisionSpec,
     RunJobSpec,
-    build_provider_client,
-    load_config,
-    load_token,
+    load_manager,
 )
 
-# 1. Real-time account-live GPU offer discovery across configured providers:
-catalog = CatalogService(cache_ttl_s=60.0)
-result = catalog.query_offers(
-    OfferQuery(gpu_model="MI300X", topology="single", sort_by="price_hourly")
+query = OfferQuery(
+    providers=("devcloud",),
+    gpu_model="MI300X",
+    topology="single",
+    sort_by="price_hourly",
+    refresh=True,
 )
-best = result.offers[0]
-
-# 2. Provision and run a fail-closed ephemeral job on the selected provider:
-cfg = load_config(provider=best.provider)
-token, warnings = load_token(cfg.credentials_path, provider=best.provider)
-client = build_provider_client(cfg, token)
-mgr = LeaseManager(cfg, client, warnings=warnings)
-
-outcome = mgr.run_ephemeral(
-    ProvisionSpec(
-        project="vllm-rocm-check",
-        region=best.regions[0] if best.regions else None,
-        size=best.size_slug,
-        ttl_minutes=30,
-    ),
-    RunJobSpec(
-        command="python3 -c 'import torch; print(torch.cuda.get_device_name(0))'",
-        in_container="rocm" if best.provider == "devcloud" else None,
-        artifact_dir=Path("./data/run_out"),
-        expected_artifacts=("out/summary.json:optional",),
-    ),
+result = CatalogService().query_offers(query)
+if not result.ok:
+    raise SystemExit(f"No complete offer result: {result.provider_status}")
+offer = next(
+    (o for o in result.offers if o.price_hourly is not None and o.regions), None
 )
+if offer is None:
+    raise SystemExit("No priced offer with a usable region")
+mgr = load_manager(offer.provider)
+if not mgr.doctor()["ok"]:
+    raise SystemExit("Check account and SSH key")
+report = mgr.status()
+if report.active_leases or report.orphan_cloud_instance_ids:
+    raise SystemExit("Reconcile managed leases first")
+spec = ProvisionSpec(
+    project="rocm-check",
+    region=query.region or offer.regions[0],
+    size=offer.size_slug,
+    image=mgr.config.default_image,
+    ttl_minutes=15,
+)
+job = RunJobSpec(
+    task_summary="Check PyTorch GPU visibility",
+    in_container="rocm",
+    command="""mkdir -p out && python3 - <<'PY'
+import json, torch
+assert torch.cuda.device_count() == 1
+with open("out/summary.json", "w") as out:
+    json.dump({"gpu": torch.cuda.get_device_name(0), "torch": torch.__version__}, out)
+PY""",
+    artifact_dir=Path("data/rocm-check").resolve(),
+    expected_artifacts=("summary.json=out/summary.json",),
+)
+plan = mgr.plan_provision(spec, job)
+if not plan["watchdog_enabled"] or plan["max_estimated_cost_usd"] is None:
+    raise SystemExit("Cannot verify watchdog or estimate")
+print(json.dumps(plan, indent=2))
 ```
 
-For an internal HTTP JSON query service (zero dependencies):
+## Paid execution
+
+Review the printed plan, choose a fresh output directory and obtain explicit
+authorization. Only then execute the next block in the same environment.
+Set `approved_budget_usd` to the remaining approved amount. The estimate is
+a preflight check, not a spending limit guaranteed by the cloud.
+
+```python
+fresh = mgr.plan_provision(spec, job)
+if fresh != plan or fresh["max_estimated_cost_usd"] > approved_budget_usd:
+    raise SystemExit("Plan changed or over budget")
+try:
+    outcome = mgr.run_ephemeral(spec, job)
+    print(json.dumps(outcome.to_dict(), indent=2))
+finally:
+    print(json.dumps(mgr.status().to_dict(), indent=2))
+if not outcome.ok or outcome.lease.state != "destroyed":
+    raise SystemExit("Check job, artifacts and teardown")
+```
+
+Inspect the required summary and audit as in [Mode A](./ephemeral_jobs.md).
+An exception during teardown requires [recovery](./recovery_and_cleanup.md).
+`load_manager` accepts optional `config_path`, `credentials_path` and `state_dir`
+paths. Its detached worker checks the token, API endpoint and effective Hot
+Aisle team before acknowledging startup. On mismatch the original client
+attempts rollback. Confirm teardown before retrying. Keep credentials valid
+through teardown and call `load_manager()` again after rotating credentials
+or switching endpoints or teams. The low-level `LeaseManager(cfg, client)`
+constructor and `load_manager(watchdog=False)` have no detached protection.
+`on_provisioned` is only a notification hook. Neither it nor a Python
+`finally` block can recover from a killed process by itself.
+
+## Local HTTP query service
 
 ```bash
 amd-gpu-lease serve-catalog --host 127.0.0.1 --port 8765 --cache-ttl 60
-# GET http://127.0.0.1:8765/v1/providers
-# GET http://127.0.0.1:8765/v1/offers?gpu=MI300X&topology=single&sort=price_hourly
 ```
+
+Query `GET /health`, `GET /v1/providers` or
+`GET /v1/offers?gpu=MI300X&topology=single&sort=price_hourly&refresh=true`.
+The service has no authentication. Keep it on loopback. Inspect `ok`,
+`query_complete` and `provider_status` even on HTTP 200. Refresh before
+selecting a plan and stop the local service when no longer needed.

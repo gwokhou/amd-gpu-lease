@@ -416,3 +416,35 @@ def test_cli_dry_run_zero_provisioning_and_token_source(
     monkeypatch.setenv("AMD_DEVCLOUD_TOKEN", "env_secret_val")
     src_env, _ = inspect_token_source(provider="devcloud")
     assert src_env == "env:AMD_DEVCLOUD_TOKEN"
+
+
+def test_cli_run_maps_expected_artifacts_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mgr, tr, ex, _ = _setup_manager(tmp_path)
+    ex.remote_files["/root/lease_job/out/summary.json"] = b'{"ok":true}'
+    args = [
+        "run",
+        "--project",
+        "mapped",
+        "--command",
+        "collect",
+        "--artifact-dir",
+        str(tmp_path / "results"),
+        "--expect",
+        "reports/local.json=out/summary.json",
+        "--json",
+    ]
+    assert main([*args, "--dry-run"], manager=mgr) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert [x["local_relpath"] for x in plan["expected_artifacts"]] == [
+        "reports/local.json"
+    ]
+    assert not any(m == "POST" for m, _, _ in tr.requests_log)
+    assert main(args, manager=mgr) == 0
+    outcome = json.loads(capsys.readouterr().out)
+    assert outcome["artifact_status"] == "complete"
+    assert outcome["lease"]["state"] == "destroyed"
+    assert (tmp_path / "results/reports/local.json").read_bytes() == b'{"ok":true}'
+    assert main([*args, "--expect", "reports/local.json=other.json"], manager=mgr) == 1
+    assert "Duplicate local" in json.loads(capsys.readouterr().out)["error"]

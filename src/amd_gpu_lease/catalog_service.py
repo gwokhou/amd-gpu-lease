@@ -117,8 +117,25 @@ class CatalogQueryResult:
     provider_status: tuple[ProviderQueryStatus, ...]
     summary: dict[str, Any]
 
+    @property
+    def query_complete(self) -> bool:
+        """At least one source answered and every requested source succeeded."""
+        targets = [
+            p
+            for p in self.provider_status
+            if self.filters.providers or p.status != "unconfigured"
+        ]
+        return bool(targets) and all(p.status in {"live", "cached"} for p in targets)
+
+    @property
+    def ok(self) -> bool:
+        """Strict query success, independent of provisioning readiness."""
+        return self.query_complete and bool(self.offers)
+
     def to_dict(self) -> dict[str, Any]:
         return {
+            "ok": self.ok,
+            "query_complete": self.query_complete,
             "queried_at": self.queried_at,
             "cache_ttl_s": self.cache_ttl_s,
             "filters": self.filters.to_dict(),
@@ -162,7 +179,7 @@ def _size_to_offer(size: GPUSize, *, provider: str) -> GPUOffer | None:
         gpu_vram_gib_total=vram_total,
         price_hourly=price_hourly,
         price_per_gpu_hourly=price_per_gpu,
-        available=size.available,
+        available=size.available and bool(size.regions),
         regions=size.regions,
         vcpus=size.vcpus,
         memory_gib=round(size.memory_mb / 1024.0, 1) if size.memory_mb else 0.0,
@@ -193,7 +210,7 @@ def _matches_query(offer: GPUOffer, size: GPUSize, query: OfferQuery) -> bool:
             return False
     if query.region:
         reg_target = query.region.strip().lower()
-        if offer.regions and reg_target not in {r.lower() for r in offer.regions}:
+        if reg_target not in {r.lower() for r in offer.regions}:
             return False
     return not (
         query.max_price_hourly is not None

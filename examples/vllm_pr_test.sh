@@ -3,7 +3,8 @@
 # Ephemeral vLLM ROCm PR verification on an on-demand AMD Instinct GPU.
 #
 # Usage:
-#   VLLM_IMAGE=<slug-from-catalog> ./examples/vllm_pr_test.sh <pr-number> [pytest-target]
+#   VLLM_IMAGE=<slug> ./examples/vllm_pr_test.sh [--dry-run] <pr-number> [pytest-target]
+#   Pin the selected offer using PROVIDER, SIZE, REGION and TTL_MINUTES.
 #
 # Examples:
 #   # 1) Find the latest vLLM/ROCm image slug on AMD Developer Cloud (zero billing):
@@ -19,8 +20,13 @@
 
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
-  echo "Usage: VLLM_IMAGE=<image-slug> $0 <vllm-pr-number> [pytest-target]" >&2
+EXTRA_ARGS=()
+if [[ "${1:-}" == "--dry-run" ]]; then
+  EXTRA_ARGS+=(--dry-run)
+  shift
+fi
+if [[ $# -lt 1 || $# -gt 2 || "${2:-}" == -* ]]; then
+  echo "Usage: VLLM_IMAGE=<image-slug> $0 [--dry-run] <vllm-pr-number> [pytest-target]" >&2
   exit 2
 fi
 
@@ -41,6 +47,11 @@ if [[ ! "${PR_NUM}" =~ ^[0-9]+$ ]]; then
   echo "error: pr-number must be numeric, got: ${PR_NUM}" >&2
   exit 2
 fi
+if [[ ! "${TTL_MINUTES}" =~ ^[1-9][0-9]*$ ]] || (( TTL_MINUTES <= 4 )); then
+  echo "error: TTL_MINUTES must leave four minutes for artifact recovery" >&2
+  exit 2
+fi
+SOFT_CUTOFF=$(( $(date +%s) + (TTL_MINUTES - 4) * 60 ))
 
 QUOTED_TARGET="$(printf '%q' "${TEST_TARGET}")"
 TMP_SCRIPT="$(mktemp -t vllm_pr_runner.XXXXXX.sh)"
@@ -79,12 +90,18 @@ PY
 }
 trap pack_outputs EXIT
 
+before_cutoff() {
+  local remaining=\$(( ${SOFT_CUTOFF} - \$(date +%s) ))
+  (( remaining > 0 )) || return 124
+  timeout -k 10s "\${remaining}s" "\$@"
+}
+
 export PYTORCH_ROCM_ARCH="${ROCM_ARCH}"
 WORK="/tmp/vllm-pr-${PR_NUM}"
 rm -rf "\${WORK}"
-git clone --depth 1 https://github.com/vllm-project/vllm.git "\${WORK}"
+before_cutoff git clone --depth 1 https://github.com/vllm-project/vllm.git "\${WORK}"
 cd "\${WORK}"
-git fetch --depth 1 origin "pull/${PR_NUM}/head:pr-${PR_NUM}"
+before_cutoff git fetch --depth 1 origin "pull/${PR_NUM}/head:pr-${PR_NUM}"
 git checkout "pr-${PR_NUM}"
 
 # Reuse pre-built C++/HIP extensions from the container image for fast Python PR checks.
@@ -107,16 +124,18 @@ for so in src.rglob("*.so"):
         shutil.copy2(so, target)
 PY
 
-command -v pytest >/dev/null 2>&1 || python3 -m pip install -q pytest
+command -v pytest >/dev/null 2>&1 || before_cutoff python3 -m pip install -q pytest
 
 set +e
-pytest -v "\${TEST_TARGET}" 2>&1 | tee "\${OUT}/pytest.log"
+before_cutoff pytest -v "\${TEST_TARGET}" 2>&1 | tee "\${OUT}/pytest.log"
 PYTEST_RC=\${PIPESTATUS[0]}
 set -e
 exit "\${PYTEST_RC}"
 EOF
 
-EXTRA_ARGS=()
+bash -n "${TMP_SCRIPT}"
+if [[ -n "${REGION:-}" ]]; then EXTRA_ARGS+=(--region "${REGION}"); fi
+if [[ -n "${SIZE:-}" ]]; then EXTRA_ARGS+=(--size "${SIZE}"); fi
 if [[ "${PROVIDER}" == "devcloud" ]]; then
   EXTRA_ARGS+=(--in-container rocm)
 fi

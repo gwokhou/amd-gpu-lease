@@ -7,9 +7,9 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
-import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from copy import copy
 from pathlib import Path
 from typing import Any
 
@@ -20,19 +20,19 @@ from amd_gpu_lease.catalog_service import (
     make_catalog_http_server,
 )
 from amd_gpu_lease.config import (
-    LeaseConfig,
     load_config,
     load_token,
     upsert_credentials_env,
 )
 from amd_gpu_lease.http_client import ProviderAuthError, redact_diagnostics
-from amd_gpu_lease.models import DEFAULT_PROVIDER, LeaseRecord, sanitize_tag_segment
+from amd_gpu_lease.models import DEFAULT_PROVIDER, sanitize_tag_segment
 from amd_gpu_lease.providers import (
     PROVIDER_TOKEN_GUIDES,
     build_provider_client,
     get_provider_capability,
     list_provider_names,
 )
+from amd_gpu_lease.runtime import build_manager as _build_manager
 from amd_gpu_lease.state_machine import (
     UNSET,
     LeaseManager,
@@ -212,6 +212,11 @@ def build_parser(*, prog: str = "amd-gpu-lease") -> argparse.ArgumentParser:
     )
     p_off.add_argument(
         "--refresh", action="store_true", help="Bypass cache and query provider APIs"
+    )
+    p_off.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit 1 for an incomplete query or no matches, preserving partial results",
     )
     p_off.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -397,42 +402,6 @@ def _parse_provider_list(raw: list[str]) -> tuple[str, ...]:
             if piece.strip():
                 items.append(piece.strip().lower())
     return tuple(dict.fromkeys(items))
-
-
-def _make_watchdog_spawner(state_dir: Path) -> Callable[[LeaseRecord], None]:
-    """Return a hook that starts a detached watchdog bounded by the lease TTL."""
-
-    def spawn(record: LeaseRecord) -> None:
-        log_dir = state_dir / "watchdog"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        argv = [
-            sys.executable,
-            "-m",
-            "amd_gpu_lease.cli",
-            "watchdog",
-            "--provider",
-            record.provider,
-            record.run_id,
-            "--json",
-        ]
-        with (log_dir / f"{record.run_id}.log").open("ab") as log:
-            subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=log,
-                start_new_session=True,
-                close_fds=True,
-            )
-
-    return spawn
-
-
-def _build_manager(cfg: LeaseConfig, token: str, warnings: list[str]) -> LeaseManager:
-    client = build_provider_client(cfg, token)
-    manager = LeaseManager(cfg, client, LeaseStore(cfg.state_dir), warnings=warnings)
-    manager.on_provisioned = _make_watchdog_spawner(cfg.state_dir)
-    return manager
 
 
 def _emit(payload: Any, *, as_json: bool, text_lines: list[str] | None = None) -> None:
@@ -766,7 +735,8 @@ def _format_dry_run_text(plan: dict[str, Any]) -> list[str]:
         f"  ssh / container: {plan['ssh_user']} (alt_port={plan['alt_ssh_port']}), "
         f"in_container={plan['in_container'] or 'none'}",
         f"  remote_dir:      {plan['remote_dir']}",
-        f"  ttl / cost cap:  {plan['ttl_minutes']} min @ {hr} "
+        f"  ttl / estimate:  {plan['ttl_minutes']} min ({plan['billable_minutes']} "
+        f"billable) @ {hr} "
         f"(est. max {est}, watchdog={plan['watchdog_enabled']})",
         f"  billing_note:    {plan['billing_note']}",
     ]
@@ -1059,7 +1029,7 @@ def _dispatch_catalog_commands(
         result = svc.query_offers(query)
         doc = result.to_dict()
         _emit(doc, as_json=args.json, text_lines=_format_offers_text(doc))
-        return 0
+        return 1 if args.strict and not result.ok else 0
     if cmd == "serve-catalog":
         svc = catalog_service or CatalogService(cache_ttl_s=args.cache_ttl)
         defaults = _parse_provider_list(args.provider)
@@ -1140,6 +1110,8 @@ def _dispatch(manager: LeaseManager, args: argparse.Namespace) -> int:
 
 def _dispatch_provision(manager: LeaseManager, args: argparse.Namespace) -> int:
     if args.no_watchdog:
+        manager = copy(manager)
+        manager.watchdog_launcher = None
         manager.on_provisioned = None
     proj = args.project or default_project_name()
     if args.alt_ssh_port is None:
@@ -1185,15 +1157,10 @@ def _dispatch_provision(manager: LeaseManager, args: argparse.Namespace) -> int:
         command=args.command,
         script_path=args.script,
         upload_path=args.upload,
-        remote_dir=args.remote_dir,
         pull_remote=args.pull_remote,
         pull_local=args.pull_local,
-        artifact_dir=args.artifact_dir,
-        expected_artifacts=tuple(args.expect or ()),
-        task_summary=args.task,
         verify_command=args.verify,
         keep_on_failure=args.keep_on_failure,
-        in_container=args.in_container,
     )
     if args.dry_run:
         plan = manager.plan_provision(

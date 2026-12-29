@@ -88,6 +88,7 @@ PROVIDER_CAPABILITIES: dict[str, ProviderCapability] = {
         default_region=DEFAULT_REGION,
         default_size=DEFAULT_SIZE,
         default_image=DEFAULT_IMAGE,
+        minimum_billable_minutes=5,
     ),
     "digitalocean": ProviderCapability(
         name="digitalocean",

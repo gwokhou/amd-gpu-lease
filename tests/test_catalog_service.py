@@ -18,8 +18,13 @@ from amd_gpu_lease.catalog_service import (
     make_catalog_http_server,
 )
 from amd_gpu_lease.cli import main
+from amd_gpu_lease.config import LeaseConfig
 from amd_gpu_lease.models import GPUSize
-from amd_gpu_lease.providers import get_provider_capability
+from amd_gpu_lease.providers import (
+    ProviderBackend,
+    build_provider_client,
+    get_provider_capability,
+)
 
 
 class _FakeCatalogClient:
@@ -41,6 +46,25 @@ class _FakeCatalogClient:
         if self._fail is not None:
             raise self._fail
         return list(self._sizes)
+
+
+class _CatalogTransport:
+    """Return successive HTTP 200 bodies through the real provider parser."""
+
+    def __init__(self, *pages: bytes) -> None:
+        self.pages = iter(pages)
+
+    def request(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, str], bytes]:
+        return 200, {}, next(self.pages)
+
+
+def _catalog_client(provider: str, *pages: bytes) -> ProviderBackend:
+    cfg = LeaseConfig(
+        provider=provider,
+        api_base_url=get_provider_capability(provider).api_base_url,
+        provider_team="test-team",
+    )
+    return build_provider_client(cfg, "test-token", transport=_CatalogTransport(*pages))
 
 
 def _sample_clients() -> dict[str, _FakeCatalogClient]:
@@ -292,3 +316,145 @@ def test_default_catalog_service_reports_file_and_env_token_sources(
     creds.chmod(0o644)
     loose_by_name = {p["name"]: p for p in svc.list_providers()}
     assert any("0600" in w for w in loose_by_name["devcloud"]["warnings"])
+
+
+def test_offers_exclude_sizes_with_no_usable_region() -> None:
+    from amd_gpu_lease import DigitalOceanV2Provider
+    from tests.fakes import FakeDevCloudTransport
+
+    backend = DigitalOceanV2Provider("fake", transport=FakeDevCloudTransport())
+    svc = CatalogService(client_resolver=lambda _: backend)
+    filters = OfferQuery(providers=("devcloud",), topology="multi")
+    assert not svc.query_offers(filters).offers
+    all_sizes = svc.query_offers(
+        OfferQuery(providers=("devcloud",), topology="multi", available_only=False)
+    )
+    assert not all_sizes.offers[0].available
+    assert not svc.query_offers(
+        OfferQuery(providers=("devcloud",), topology="multi", region="atl1")
+    ).offers
+
+
+def test_offers_strict_preserves_partial_results_and_distinguishes_no_stock(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clients = _sample_clients()
+    svc = CatalogService(client_resolver=clients.get)
+    assert svc.query_offers().ok  # Ignore unconfigured providers unless named.
+    assert not svc.query_offers(OfferQuery(providers=("devcloud", "runpod"))).ok
+    clients["runpod"] = _FakeCatalogClient("runpod", [], fail=RuntimeError("offline"))
+    for strict, expected_rc in [([], 0), (["--strict"], 1)]:
+        assert main(["offers", "--json", *strict], catalog_service=svc) == expected_rc
+        result = json.loads(capsys.readouterr().out)
+        assert result["offers"] and not result["ok"]
+        assert result["query_complete"] is False
+        assert any(p["status"] == "error" for p in result["provider_status"])
+    args = ["offers", "--provider", "devcloud", "--strict", "--json"]
+    assert main([*args, "--gpu", "MI355X"], catalog_service=svc) == 1
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["query_complete"] and not empty["ok"] and not empty["offers"]
+    assert main(args, catalog_service=svc) == 0
+    assert json.loads(capsys.readouterr().out)["ok"]
+    clients.clear()
+    assert not CatalogService(client_resolver=clients.get).query_offers().query_complete
+
+
+def test_strict_offers_rejects_maintenance_page_and_retries_without_cache(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    healthy = _sample_clients()["devcloud"]
+    recovering = _catalog_client(
+        "digitalocean", b"<html>maintenance</html>", b'{"sizes":[]}'
+    )
+    svc = CatalogService(
+        cache_ttl_s=60,
+        client_resolver=lambda name: healthy if name == "devcloud" else recovering,
+    )
+    args = ["offers", "--provider", "devcloud,digitalocean", "--strict", "--json"]
+    assert main(args, catalog_service=svc) == 1
+    partial = json.loads(capsys.readouterr().out)
+    assert not partial["ok"] and not partial["query_complete"]
+    assert [offer["provider"] for offer in partial["offers"]] == ["devcloud"]
+    statuses = {p["provider"]: p["status"] for p in partial["provider_status"]}
+    assert statuses == {"devcloud": "live", "digitalocean": "error"}
+    assert main(args, catalog_service=svc) == 0
+    complete = json.loads(capsys.readouterr().out)
+    assert complete["ok"] and complete["query_complete"]
+    assert {p["provider"]: p["status"] for p in complete["provider_status"]} == {
+        "devcloud": "cached",
+        "digitalocean": "live",
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider", "key"),
+    [
+        ("devcloud", "sizes"),
+        ("digitalocean", "sizes"),
+        ("vultr", "plans_metal"),
+        ("runpod", "gpus"),
+        ("hotaisle", "available"),
+    ],
+)
+def test_catalog_distinguishes_malformed_pages_from_empty_lists(
+    provider: str, key: str
+) -> None:
+    malformed = [
+        b"<html>maintenance</html>",
+        b"",
+        b'{"message":"private diagnostics"}',
+        json.dumps({key: {}}).encode(),
+        json.dumps({key: [None]}).encode(),
+        json.dumps({key: [{}]}).encode(),
+    ]
+    client = _catalog_client(provider, *malformed, json.dumps({key: []}).encode())
+    svc = CatalogService(client_resolver=lambda _: client)
+    query = OfferQuery(providers=(provider,), refresh=True)
+    for page in malformed:
+        result = svc.query_offers(query)
+        status = result.provider_status[0]
+        assert status.status == "error", page
+        assert status.error and "private diagnostics" not in status.error
+        assert not result.query_complete and not result.offers
+    empty = svc.query_offers(query)
+    assert empty.query_complete and not empty.offers and not empty.ok
+
+
+@pytest.mark.parametrize(
+    ("provider", "key"),
+    [
+        ("hotaisle", None),
+        ("hotaisle", "items"),
+        ("hotaisle", "results"),
+        ("hotaisle", "data"),
+        ("runpod", None),
+        ("runpod", "data"),
+    ],
+)
+def test_catalog_accepts_alternative_list_formats(
+    provider: str, key: str | None
+) -> None:
+    row = (
+        {"specs": {"gpus": [{"model": "MI300X", "count": 1}]}}
+        if provider == "hotaisle"
+        else {"name": "MI300X"}
+    )
+    page = json.dumps({key: [row]} if key else [row]).encode()
+    assert _catalog_client(provider, page).list_sizes()[0].gpu_model == "MI300X"
+
+
+@pytest.mark.parametrize(
+    ("provider", "first_page"),
+    [
+        ("devcloud", {"sizes": [{"slug": "cpu"}], "links": {"pages": {"next": "2"}}}),
+        ("vultr", {"plans_metal": [{"id": "cpu"}], "meta": {"links": {"next": "2"}}}),
+    ],
+)
+def test_catalog_rejects_malformed_second_page(
+    provider: str, first_page: dict[str, Any]
+) -> None:
+    client = _catalog_client(provider, json.dumps(first_page).encode(), b"[]")
+    svc = CatalogService(client_resolver=lambda _: client)
+    result = svc.query_offers(OfferQuery(providers=(provider,)))
+    assert result.provider_status[0].status == "error"
+    assert not result.query_complete

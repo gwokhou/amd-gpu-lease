@@ -266,6 +266,7 @@ class ProviderCapability:
     default_region: str
     default_size: str
     default_image: str
+    minimum_billable_minutes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)

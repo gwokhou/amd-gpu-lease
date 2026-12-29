@@ -701,3 +701,48 @@ def test_run_ephemeral_interrupt_during_harvest_and_long_tagless_orphan(
     assert st.orphan_cloud_instance_ids == (909,)
     reap_dry = mgr.reap(project="very_long_rocm_project_name", dry_run=True)
     assert reap_dry["destroy_targets"] == ["909"]
+
+
+def test_shared_state_caps_all_providers_without_double_counting(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    first, transport, _, _ = _setup_manager(tmp_path)
+    other_transport = FakeDevCloudTransport(ssh_keys=transport.ssh_keys)
+    other = LeaseManager(
+        replace(first.config, provider="digitalocean"),
+        DigitalOceanV2Provider(
+            "test", provider_name="digitalocean", transport=other_transport
+        ),
+    )
+    one = first.up(project="p1")
+    spec = ProvisionSpec(project="p2", wait=False)
+    with pytest.raises(RuntimeError, match="devcloud"):
+        other.plan_provision(spec)
+    with pytest.raises(RuntimeError, match="devcloud"):
+        other.up_spec(spec)
+    assert not any(m == "POST" for m, _, _ in other_transport.requests_log)
+    two = other.up_spec(replace(spec, allow_multiple=True))
+    # IDs from distinct providers can collide, and each record also exists remotely.
+    assert one.instance_id == two.instance_id
+    other.config = replace(other.config, max_concurrent_instances=2)
+    with pytest.raises(RuntimeError, match="already active"):
+        other.plan_provision(spec)
+    first.destroy(one.run_id)
+    assert other.plan_provision(spec)["ok"]
+    other.destroy(two.run_id)
+
+
+def test_plan_uses_provider_minimum_and_keeps_unknown_prices_unknown(
+    tmp_path: Path,
+) -> None:
+    mgr, tr, _, _ = _setup_manager(tmp_path)
+    spec = ProvisionSpec(project="brief", ttl_minutes=1)
+    plan = mgr.plan_provision(spec)
+    assert plan["ttl_minutes"] == 1
+    assert plan["max_estimated_cost_usd"] == 0.1658
+    assert plan["billable_minutes"] == 5
+    tr.sizes[0]["price_hourly"] = 0
+    assert mgr.plan_provision(spec)["max_estimated_cost_usd"] is None
+    assert not any(m == "POST" for m, _, _ in tr.requests_log)

@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise bundled agent workflows without a cloud account."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.fakes import FakeDevCloudTransport
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills" / "amd-gpu-lease"
+RECIPE = ROOT / "examples" / "vllm_pr_test.sh"
+
+
+def test_vllm_recipe_preview_pins_offer(
+    tmp_path: Path,
+    local_cloud: FakeDevCloudTransport,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}:{os.environ['PATH']}")
+    monkeypatch.setenv("PROVIDER", "devcloud")
+    monkeypatch.setenv("VLLM_IMAGE", local_cloud.images[0]["slug"])
+    monkeypatch.setenv("REGION", "atl1")
+    local_cloud.sizes[0]["slug"] = "chosen-mi300x-1x"
+    monkeypatch.setenv("SIZE", "chosen-mi300x-1x")
+    monkeypatch.setenv("TTL_MINUTES", "20")
+    proc = subprocess.run(
+        ["bash", str(RECIPE), "--dry-run", "12345", "tests/test_gpu.py::test_shape[1]"],
+        cwd=tmp_path,
+        timeout=10,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    plan = json.loads(proc.stdout)
+    assert plan["dry_run"] and plan["watchdog_enabled"]
+    assert plan["project"] == "vllm-pr-12345"
+    assert plan["in_container"] == "rocm" and plan["ttl_minutes"] == 20
+    assert plan["size"] == "chosen-mi300x-1x" and plan["region"] == "atl1"
+    assert [a["local_relpath"] for a in plan["expected_artifacts"]] == [
+        "summary.json",
+        "pytest.log",
+    ]
+    assert all(m == "GET" for m, _, _ in local_cloud.requests_log)
+
+
+def test_skill_links_and_shell_examples() -> None:
+    entry = (SKILL / "SKILL.md").read_text()
+    refs = {
+        "discovery_and_selection.md",
+        "ephemeral_jobs.md",
+        "interactive_debugging.md",
+        "recovery_and_cleanup.md",
+        "provider_specifics.md",
+        "python_sdk_and_env.md",
+        "vllm_rocm_workflows.md",
+    }
+    assert refs <= set(re.findall(r"\]\(\./references/([\w.]+)\)", entry))
+    for path in SKILL.rglob("*.md"):
+        doc = path.read_text()
+        for target in re.findall(r"\]\((\.[^)]+)\)", doc):
+            assert (path.parent / target).is_file(), target
+        for block in re.findall(r"```bash\n(.*?)```", doc, re.S):
+            subprocess.run(["bash", "-n"], input=block, text=True, check=True)
+        for line in doc.splitlines():
+            # Cleanup instructions must be safe to paste during inspection.
+            if line.startswith("amd-gpu-lease reap "):
+                assert "--dry-run" in line and "--project" in line
+
+
+def test_skill_sdk_example_previews_without_provisioning(
+    tmp_path: Path,
+    local_cloud: FakeDevCloudTransport,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    reference = (SKILL / "references/python_sdk_and_env.md").read_text()
+    code, paid = re.findall(r"```python\n(.*?)```", reference, re.S)
+    namespace: dict[str, Any] = {}
+    exec(compile(code, "python_sdk_and_env.md", "exec"), namespace)
+    plan = namespace["plan"]
+    assert plan["watchdog_enabled"] and plan["no_instance_created"]
+    assert plan["size"] == local_cloud.sizes[0]["slug"]
+    assert plan["expected_artifacts"][0]["required"]
+    assert "summary.json" in namespace["job"].command
+    namespace["approved_budget_usd"] = 0.01
+    with pytest.raises(SystemExit, match="budget"):
+        exec(compile(paid, "python_sdk_and_env.md", "exec"), namespace)
+    local_cloud.sizes[0]["price_hourly"] = 0
+    with pytest.raises(SystemExit, match="priced offer"):
+        exec(compile(code, "python_sdk_and_env.md", "exec"), {})
+    local_cloud.sizes.clear()
+    with pytest.raises(SystemExit, match="offer"):
+        exec(compile(code, "python_sdk_and_env.md", "exec"), {})
+    assert all(m == "GET" for m, _, _ in local_cloud.requests_log)
+
+
+@pytest.mark.parametrize("guide", ["ephemeral_jobs", "interactive_debugging"])
+def test_documented_mode_previews(
+    guide: str,
+    tmp_path: Path,
+    local_cloud: FakeDevCloudTransport,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}:{os.environ['PATH']}")
+    monkeypatch.setenv("SIZE", local_cloud.sizes[0]["slug"])
+    monkeypatch.setenv("IMAGE", local_cloud.images[0]["slug"])
+    monkeypatch.setenv("REGION", "atl1")
+    (tmp_path / "bench.sh").write_text("echo ok\n")
+    with tarfile.open(tmp_path / "bundle.tar.gz", "w:gz") as tar:
+        tar.add(tmp_path / "bench.sh", arcname="bench.sh")
+    example = (SKILL / f"references/{guide}.md").read_text()
+    preview = re.findall(r"```bash\n(.*?)```", example, re.S)[0]
+    assert "--dry-run" in preview
+    run = subprocess.run(
+        ["bash", "-ec", preview],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert run.returncode == 0, (run.stdout, run.stderr)
+    plan = json.loads(run.stdout)
+    assert plan["dry_run"] and plan["watchdog_enabled"]
+    assert plan["expected_artifacts"][0]["required"]
+    assert plan["in_container"] == "rocm"
+    assert all(m == "GET" for m, _, _ in local_cloud.requests_log)
+
+
+def test_cleanup_guide_previews_only_the_selected_project(
+    tmp_path: Path,
+    local_cloud: FakeDevCloudTransport,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}:{os.environ['PATH']}")
+    monkeypatch.setenv("PROVIDER", "devcloud")
+    monkeypatch.setenv("PROJECT", "mine")
+    for instance_id, project in [(981, "mine"), (982, "other")]:
+        local_cloud.droplets[instance_id] = {
+            "id": instance_id,
+            "name": project,
+            "status": "active",
+            "size_slug": local_cloud.sizes[0]["slug"],
+            "tags": ["managed-by:amd-gpu-lease", f"project:{project}"],
+        }
+    guide = (SKILL / "references/recovery_and_cleanup.md").read_text()
+    preview = re.findall(r"```bash\n(.*?)```", guide, re.S)[0]
+    proc = subprocess.run(
+        ["bash", "-ec", preview],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    status, end = json.JSONDecoder().raw_decode(proc.stdout)
+    result = json.loads(proc.stdout[end:])
+    assert status["total_cloud_instances"] == 2
+    assert result["dry_run"] and result["destroy_targets"] == ["981"]
+    assert result["other_projects_with_reapable"] == ["other"]
+    assert all(method == "GET" for method, _, _ in local_cloud.requests_log)
+    assert len(local_cloud.droplets) == 2

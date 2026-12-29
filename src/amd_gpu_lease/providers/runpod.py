@@ -31,6 +31,7 @@ from amd_gpu_lease.models import (
     project_tag_matches,
 )
 from amd_gpu_lease.providers import get_provider_capability
+from amd_gpu_lease.providers._catalog import catalog_id, catalog_items
 
 _STANDARD_GPU_COUNTS = (1, 2, 4, 8)
 _CURATED_ROCM_IMAGES: tuple[tuple[str, str], ...] = (
@@ -110,13 +111,7 @@ class RunPodProvider:
         _, body = self._http.request_json(
             "GET", "/catalog/gpus?product=POD", retry_transient=True
         )
-        if isinstance(body, list):
-            return [x for x in body if isinstance(x, dict)]
-        if isinstance(body, dict):
-            raw = body.get("gpus") or body.get("data") or []
-            if isinstance(raw, list):
-                return [x for x in raw if isinstance(x, dict)]
-        return []
+        return catalog_items(body, "gpus", "data", allow_list=True)
 
     def get_account(self) -> AccountInfo:
         # Validate token via lightweight catalog/pods call.
@@ -136,9 +131,7 @@ class RunPodProvider:
         gpus = self._fetch_catalog_gpus()
         sizes: list[GPUSize] = []
         for gpu in gpus:
-            gpu_id = str(gpu.get("id") or gpu.get("name") or "").strip()
-            if not gpu_id:
-                continue
+            gpu_id = catalog_id(gpu.get("id") or gpu.get("name"))
             display = str(gpu.get("displayName") or gpu.get("name") or gpu_id)
             manufacturer = str(gpu.get("manufacturer") or "")
             price_obj = gpu.get("price") or {}

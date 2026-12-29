@@ -30,6 +30,7 @@ from amd_gpu_lease.models import (
     project_tag_matches,
 )
 from amd_gpu_lease.providers import get_provider_capability
+from amd_gpu_lease.providers._catalog import catalog_items
 
 _GIB = 1024**3
 _MIB = 1024**2
@@ -98,7 +99,8 @@ class HotAisleProvider:
         )
         self.base_url = self._http.base_url
 
-    def _resolve_team(self) -> str:
+    def resolve_team(self) -> str:
+        """Return the configured or discovered team used for all VM requests."""
         if self._team:
             return self._team
         for endpoint in ("/teams/", "/user/teams/", "/user/"):
@@ -128,10 +130,10 @@ class HotAisleProvider:
         )
 
     def _team_prefix(self) -> str:
-        return f"/teams/{urllib.parse.quote(self._resolve_team(), safe='')}"
+        return f"/teams/{urllib.parse.quote(self.resolve_team(), safe='')}"
 
     def get_account(self) -> AccountInfo:
-        team = self._resolve_team()
+        team = self.resolve_team()
         return AccountInfo(
             instance_limit=8,
             status="active",
@@ -149,25 +151,29 @@ class HotAisleProvider:
             f"{self._team_prefix()}/virtual_machines/available/",
             retry_transient=True,
         )
-        raw_items = _extract_items(body, ("available", "items", "results", "data"))
+        raw_items = catalog_items(
+            body, "available", "items", "results", "data", allow_list=True
+        )
         sizes: list[GPUSize] = []
         used_slugs: set[str] = set()
         for item in raw_items:
-            specs = item.get("Specs") or item.get("specs") or {}
-            if not isinstance(specs, Mapping):
-                continue
+            specs = item.get("Specs") or item.get("specs")
+            if not isinstance(specs, Mapping) or not specs:
+                raise ProviderAPIError(None, "Invalid Hot Aisle catalog specs")
             cpus = int(specs.get("cpu_cores") or 0)
             ram_bytes = int(specs.get("ram_capacity") or 0)
             disk_bytes = int(specs.get("disk_capacity") or 0)
             ram_mb = ram_bytes // _MIB if ram_bytes > 1024 * 1024 else ram_bytes
             ram_gb = ram_bytes // _GIB if ram_bytes >= _GIB else max(0, ram_mb // 1024)
             disk_gb = disk_bytes // _GIB if disk_bytes >= _GIB else disk_bytes
-            gpus_raw = specs.get("gpus") or ()
+            gpus_raw = specs.get("gpus", [])
+            if not isinstance(gpus_raw, list):
+                raise ProviderAPIError(None, "Invalid Hot Aisle catalog GPU list")
             gpu_count = 0
             gpu_model: str | None = None
             for gpu_entry in gpus_raw:
                 if not isinstance(gpu_entry, Mapping):
-                    continue
+                    raise ProviderAPIError(None, "Invalid Hot Aisle catalog GPU")
                 gpu_count += int(gpu_entry.get("count") or 1)
                 if gpu_model is None and gpu_entry.get("model"):
                     gpu_model = normalize_gpu_model(str(gpu_entry["model"]))

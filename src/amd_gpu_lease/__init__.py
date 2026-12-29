@@ -9,7 +9,7 @@ from importlib.metadata import PackageNotFoundError, version
 try:
     __version__ = version("amd-gpu-lease")
 except PackageNotFoundError:
-    __version__ = "0.2.0"
+    __version__ = "0.3.0"
 
 from amd_gpu_lease.artifacts import parse_expect_spec
 from amd_gpu_lease.catalog_service import (
@@ -82,6 +82,7 @@ from amd_gpu_lease.providers.digitalocean import DigitalOceanV2Provider
 from amd_gpu_lease.providers.hotaisle import HotAisleProvider
 from amd_gpu_lease.providers.runpod import RunPodProvider
 from amd_gpu_lease.providers.vultr import VultrProvider
+from amd_gpu_lease.runtime import load_manager
 from amd_gpu_lease.state_machine import (
     UNSET,
     LeaseManager,
@@ -152,6 +153,7 @@ __all__ = [
     "is_amd_gpu_text",
     "list_provider_names",
     "load_config",
+    "load_manager",
     "load_token",
     "make_catalog_http_server",
     "normalize_gpu_model",

@@ -28,6 +28,7 @@ from amd_gpu_lease.models import (
     SSHKeyInfo,
 )
 from amd_gpu_lease.providers import get_provider_capability
+from amd_gpu_lease.providers._catalog import catalog_items
 
 
 class DigitalOceanV2Provider:
@@ -89,14 +90,17 @@ class DigitalOceanV2Provider:
             query = urllib.parse.urlencode([*base_params, ("page", str(page))])
             page_path = f"{split.path}?{query}" if query else split.path
             _, body = self._http.request_json("GET", page_path, retry_transient=True)
-            if not isinstance(body, dict):
+            if item_key == "sizes":
+                page_items = catalog_items(body, item_key)
+            elif isinstance(body, dict):
+                raw_page = body.get(item_key)
+                page_items = (
+                    [x for x in raw_page if isinstance(x, dict)]
+                    if isinstance(raw_page, list)
+                    else []
+                )
+            else:
                 return items
-            raw_page = body.get(item_key)
-            page_items = (
-                [x for x in raw_page if isinstance(x, dict)]
-                if isinstance(raw_page, list)
-                else []
-            )
             items.extend(page_items)
             pages = (body.get("links") or {}).get("pages") or {}
             has_next = bool(pages.get("next"))
@@ -130,6 +134,10 @@ class DigitalOceanV2Provider:
 
     def list_sizes(self) -> list[GPUSize]:
         raw = self._get_paginated("/v2/sizes?per_page=100", "sizes")
+        for item in raw:
+            slug = item.get("slug")
+            if not isinstance(slug, str) or not slug.strip():
+                raise ProviderAPIError(None, "Missing or invalid catalog size slug")
         return [GPUSize.from_api(item, provider=self.provider_name) for item in raw]
 
     def list_regions(self) -> list[RegionInfo]:

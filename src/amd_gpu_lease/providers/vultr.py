@@ -31,6 +31,7 @@ from amd_gpu_lease.models import (
     normalize_gpu_model,
 )
 from amd_gpu_lease.providers import get_provider_capability
+from amd_gpu_lease.providers._catalog import catalog_id, catalog_items
 
 _HOURS_PER_MONTH = 730.0
 
@@ -91,11 +92,14 @@ class VultrProvider:
             query = urllib.parse.urlencode(params)
             req_path = f"{split.path}?{query}" if query else split.path
             _, body = self._http.request_json("GET", req_path, retry_transient=True)
-            if not isinstance(body, dict):
+            if item_key == "plans_metal":
+                items.extend(catalog_items(body, item_key))
+            elif isinstance(body, dict):
+                raw = body.get(item_key)
+                if isinstance(raw, list):
+                    items.extend(x for x in raw if isinstance(x, dict))
+            else:
                 return items
-            raw = body.get(item_key)
-            if isinstance(raw, list):
-                items.extend(x for x in raw if isinstance(x, dict))
             meta = body.get("meta") or {}
             links = meta.get("links") if isinstance(meta, Mapping) else {}
             next_cursor = links.get("next") if isinstance(links, Mapping) else None
@@ -134,9 +138,7 @@ class VultrProvider:
         raw = self._get_cursor_paginated("/plans-metal?per_page=100", "plans_metal")
         sizes: list[GPUSize] = []
         for item in raw:
-            plan_id = str(item.get("id") or "")
-            if not plan_id:
-                continue
+            plan_id = catalog_id(item.get("id"))
             plan_type = str(item.get("type") or "")
             locations = tuple(str(loc) for loc in (item.get("locations") or ()))
             monthly = float(item.get("monthly_cost") or 0.0)

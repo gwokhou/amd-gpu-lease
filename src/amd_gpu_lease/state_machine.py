@@ -44,6 +44,7 @@ from amd_gpu_lease.models import (
     ConnectivityReport,
     ConnectivityVerdict,
     ExpectedArtifact,
+    GPUSize,
     ImageInfo,
     InstanceInfo,
     LeaseRecord,
@@ -375,6 +376,8 @@ class LeaseManager:
         self._sleep = sleep_fn
         self._clock = clock_fn
         self.warnings = list(warnings)
+        # A configured watchdog is mandatory. Notification hooks remain best effort.
+        self.watchdog_launcher: Callable[[LeaseRecord], None] | None = None
         # Optional best-effort hook fired once the instance exists (e.g. a watchdog).
         self.on_provisioned: Callable[[LeaseRecord], None] | None = None
 
@@ -701,22 +704,27 @@ class LeaseManager:
         cloud_instances = self.client.list_instances()
         managed = [d for d in cloud_instances if d.is_managed]
         managed_ids = {str(d.id) for d in managed}
-        inflight_local = [
-            lease
-            for lease in self.store.list_active(provider=self.provider_name)
-            if lease.state
-            not in {LeaseState.DESTROYED, LeaseState.FAILED, LeaseState.DESTROY_FAILED}
-            and (lease.instance_id is None or str(lease.instance_id) not in managed_ids)
-        ]
-        total_active = len(managed) + len(inflight_local)
-        if total_active >= self.config.max_concurrent_instances:
-            ids = ", ".join(
-                [*(str(d.id) for d in managed), *(x.run_id for x in inflight_local)]
-            )
+        managed_runs = {d.run_tag for d in managed}
+        active = [f"{self.provider_name}:{d.id}" for d in managed]
+        # Only the target provider was queried. Other providers' local leases
+        # (including unconfirmed failures) count until reconciled and archived.
+        for lease in self.store.list_active():
+            if lease.state == LeaseState.DESTROYED:
+                continue
+            if lease.provider == self.provider_name:
+                if (
+                    lease.instance_id is not None
+                    and str(lease.instance_id) in managed_ids
+                ):
+                    continue
+                if lease.instance_id is None and lease.run_id in managed_runs:
+                    continue
+            active.append(f"{lease.provider}:{lease.run_id}")
+        if len(active) >= self.config.max_concurrent_instances:
             raise RuntimeError(
-                f"Refusing to provision on {self.provider_name}: {total_active} "
-                f"managed lease(s) already active ({ids}); destroy/reap first or "
-                "pass --allow-multiple"
+                f"Refusing to provision on {self.provider_name}: {len(active)} "
+                f"managed lease(s) already active ({', '.join(active)}). "
+                "Reconcile first or pass --allow-multiple"
             )
 
     def _validate_preflight(
@@ -728,7 +736,7 @@ class LeaseManager:
         ttl_minutes: int,
         ssh_key_id: int | str | None,
         allow_multiple: bool,
-    ) -> tuple[SSHKeyInfo | None, Path]:
+    ) -> tuple[SSHKeyInfo | None, Path, GPUSize]:
         if not (1 <= ttl_minutes <= self.config.max_ttl_minutes):
             raise ValueError(
                 f"ttl_minutes={ttl_minutes} outside [1, {self.config.max_ttl_minutes}]"
@@ -772,8 +780,9 @@ class LeaseManager:
                 if local_pair is not None
                 else self.config.default_ssh_key_path
             )
-            return None, eff_path
-        return self._resolve_ssh_key(ssh_key_id)
+            return None, eff_path, size_obj
+        key, path = self._resolve_ssh_key(ssh_key_id)
+        return key, path, size_obj
 
     def _resolve_ssh_key(self, ssh_key_id: int | str | None) -> tuple[SSHKeyInfo, Path]:
         cloud_keys = self.client.list_ssh_keys()
@@ -968,7 +977,7 @@ class LeaseManager:
             remote_dir=eff_remote_dir,
         )
         with self.store.locked():
-            matched_key, effective_key_path = self._validate_preflight(
+            matched_key, effective_key_path, _ = self._validate_preflight(
                 region=region,
                 size=size,
                 image=image,
@@ -1046,7 +1055,7 @@ class LeaseManager:
             self.config.alt_ssh_port,
             supported=self.capability.supports_alt_ssh_port,
         )
-        matched_key, effective_key_path = self._validate_preflight(
+        matched_key, effective_key_path, size_obj = self._validate_preflight(
             region=res_region,
             size=res_size,
             image=res_image,
@@ -1054,23 +1063,10 @@ class LeaseManager:
             ssh_key_id=eff_spec.ssh_key_id,
             allow_multiple=eff_spec.allow_multiple,
         )
-        sizes = self.client.list_sizes()
-        size_obj = next(
-            (
-                s
-                for s in sizes
-                if s.slug == res_size
-                or (self.provider_name == "hotaisle" and s.slug.startswith(res_size))
-            ),
-            None,
-        )
-        price_hourly = (
-            size_obj.price_hourly
-            if size_obj is not None and size_obj.price_hourly > 0
-            else None
-        )
+        price_hourly = size_obj.price_hourly if size_obj.price_hourly > 0 else None
+        billable_minutes = max(res_ttl, self.capability.minimum_billable_minutes)
         max_cost = (
-            round(price_hourly * (res_ttl / 60.0), 4)
+            round(price_hourly * (billable_minutes / 60.0), 4)
             if price_hourly is not None
             else None
         )
@@ -1083,11 +1079,12 @@ class LeaseManager:
             "provision_mode": self.capability.provision_mode,
             "project": sanitize_tag_segment(eff_spec.project),
             "region": res_region,
-            "size": size_obj.slug if size_obj is not None else res_size,
-            "gpu_model": size_obj.normalized_gpu_model if size_obj else None,
-            "gpu_count": size_obj.effective_gpu_count if size_obj else None,
+            "size": size_obj.slug,
+            "gpu_model": size_obj.normalized_gpu_model,
+            "gpu_count": size_obj.effective_gpu_count,
             "image": res_image,
             "ttl_minutes": res_ttl,
+            "billable_minutes": billable_minutes,
             "price_hourly": price_hourly,
             "max_estimated_cost_usd": max_cost,
             "billing_note": self.capability.billing_note,
@@ -1099,7 +1096,7 @@ class LeaseManager:
             "remote_dir": eff_spec.remote_dir or default_rdir,
             "artifact_dir": str(art_dir) if art_dir is not None else None,
             "expected_artifacts": [item.to_dict() for item in expected_items],
-            "watchdog_enabled": watchdog_enabled,
+            "watchdog_enabled": watchdog_enabled and self.watchdog_launcher is not None,
         }
 
     def up_spec(self, spec: ProvisionSpec) -> LeaseRecord:
@@ -1153,6 +1150,8 @@ class LeaseManager:
                     ssh_port=instance.ssh_port or record.ssh_port,
                     ssh_user=instance.ssh_user or record.ssh_user,
                 )
+                if self.watchdog_launcher is not None:
+                    self.watchdog_launcher(record)
                 self._notify_provisioned(record)
                 if not spec.wait:
                     return record

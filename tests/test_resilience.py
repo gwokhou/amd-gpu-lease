@@ -285,3 +285,23 @@ def test_in_container_timeout_and_watchdog_sync_container_before_salvage(
     probe_idx2 = next(i for i, cmd in enumerate(cmds2) if PROBE_MARKER in cmd)
     assert sync_idx2 < probe_idx2
     assert tr2.droplets == {}
+
+
+def test_custom_manager_previews_no_watchdog_and_rolls_back_required_spawn_failure(
+    tmp_path: Path,
+) -> None:
+    mgr, tr, _, _ = _setup_manager(tmp_path)
+    spec = ProvisionSpec(project="guarded", wait=False)
+    assert not mgr.plan_provision(spec)["watchdog_enabled"]
+    mgr.on_provisioned = lambda record: None
+    assert not mgr.plan_provision(spec)["watchdog_enabled"]
+
+    def failed_launch(_record: LeaseRecord) -> None:
+        raise OSError("watchdog not ready")
+
+    mgr.watchdog_launcher = failed_launch
+    assert mgr.plan_provision(spec)["watchdog_enabled"]
+    with pytest.raises(OSError, match="watchdog not ready"):
+        mgr.up_spec(spec)
+    assert not tr.droplets and not mgr.store.list_active()
+    assert [m for m, _, _ in tr.requests_log if m != "GET"] == ["POST", "DELETE"]
