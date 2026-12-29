@@ -29,8 +29,7 @@
 
 ### Live verification on AMD Developer Cloud
 
-- The [ROCm smoke test](examples/rocm_smoke_test.sh) passed on one AMD Instinct MI300X VF in `atl1` with PyTorch 2.10.0 and ROCm 7.2. The 512 × 512 FP32 matrix multiplication had a maximum absolute error of `0.00010681` against the CPU reference, below the `0.001` threshold.
-- The CLI downloaded `summary.json`, recorded its SHA-256 checksum and automatically destroyed the instance. The lease lasted 3 minutes 19 seconds. An independent lookup by instance ID returned HTTP 404, and `status --compact` reported `teardown_confirmed=true`. No active leases or cloud instances remained.
+- `amd-gpu-lease run` provisioned a single AMD Instinct MI300X in `atl1`, ran the [PyTorch ROCm example](examples/rocm_smoke_test.sh), downloaded the results and automatically deleted the instance. A separate check confirmed that no cloud instances remained.
 
 ## v0.3.0 (2026-12-29)
 
